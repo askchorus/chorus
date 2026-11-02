@@ -5,6 +5,10 @@
 <h1 align="center">Chorus</h1>
 
 <p align="center">
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
   One question, every AI at once.<br>
   A native Mac app that puts ChatGPT, Claude, Gemini and more side by side,<br>
   signed in with the accounts you already have. No API key needed.
