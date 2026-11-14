@@ -35,9 +35,9 @@
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Chorus transcribes your speech on-device to fill the quick-input box.</string>
 	<key>NSSupportsAutomaticTermination</key>
-	<true/>
+	<false/>
 	<key>NSSupportsSuddenTermination</key>
-	<true/>
+	<false/>
 	<key>SUFeedURL</key>
 	<string>https://zhouyixiao.com/chorus/appcast.xml</string>
 	<key>SUPublicEDKey</key>

@@ -17,12 +17,19 @@ final class CompletionNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     private var didRequestAuth = false
 
+    /// `UNUserNotificationCenter.current()` throws an Objective-C `NSInternalInconsistencyException`
+    /// when invoked outside a `.app` bundle (e.g. `swift test` / `xctest` or `swift run`).
+    private var center: UNUserNotificationCenter? {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
+        return UNUserNotificationCenter.current()
+    }
+
     private override init() {
         super.init()
         // CRITICAL: install ourselves as delegate so notifications display even when
         // Chorus is the frontmost app. macOS suppresses banners for foreground apps
         // unless willPresent explicitly says otherwise.
-        UNUserNotificationCenter.current().delegate = self
+        center?.delegate = self
     }
 
     // MARK: UNUserNotificationCenterDelegate
@@ -38,9 +45,9 @@ final class CompletionNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// Request notification permission. Idempotent — only triggers system dialog the first time.
     func requestAuthorizationIfNeeded() {
-        guard !didRequestAuth else { return }
+        guard !didRequestAuth, let center else { return }
         didRequestAuth = true
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
             let errStr = error?.localizedDescription ?? "nil"
             clog("auth requested — granted: \(granted), error: \(errStr)")
         }
@@ -49,7 +56,8 @@ final class CompletionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// Fire a test notification immediately — bypasses completion-detection logic so we can
     /// isolate whether permission/delivery itself is broken.
     func sendTestNotification() {
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
+        guard let center else { return }
+        center.getNotificationSettings { settings in
             clog("test — authStatus=\(settings.authorizationStatus.rawValue), alert=\(settings.alertSetting.rawValue), sound=\(settings.soundSetting.rawValue)")
         }
 
@@ -64,7 +72,7 @@ final class CompletionNotifier: NSObject, UNUserNotificationCenterDelegate {
             trigger: nil
         )
 
-        UNUserNotificationCenter.current().add(req) { error in
+        center.add(req) { error in
             let errStr = error?.localizedDescription ?? "nil"
             clog("test posted — error: \(errStr)")
         }
@@ -85,7 +93,7 @@ final class CompletionNotifier: NSObject, UNUserNotificationCenterDelegate {
         // never typed is pure noise.
         if source == .agent { shouldNotify = false }
         clog("batch complete — source=\(source), mode=\(mode), shouldNotify=\(shouldNotify)")
-        guard shouldNotify else { return }
+        guard shouldNotify, let center else { return }
 
         let content = UNMutableNotificationContent()
         content.title = "Chorus"
@@ -98,7 +106,7 @@ final class CompletionNotifier: NSObject, UNUserNotificationCenterDelegate {
             trigger: nil
         )
 
-        UNUserNotificationCenter.current().add(req) { error in
+        center.add(req) { error in
             let errStr = error?.localizedDescription ?? "nil"
             clog("real notification posted — error: \(errStr)")
         }
@@ -107,13 +115,14 @@ final class CompletionNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// A comparison finished while Chorus wasn't frontmost. The user started it and went
     /// elsewhere, so it notifies in every mode but "off".
     func postComparisonReady() {
-        guard (UserDefaults.standard.string(forKey: "notifyMode") ?? "quickOnly") != "off" else { return }
+        guard (UserDefaults.standard.string(forKey: "notifyMode") ?? "quickOnly") != "off",
+              let center else { return }
         let content = UNMutableNotificationContent()
         content.title = L("summary.ready")
         content.body = L("summary.readyBody")
         content.sound = .default
         let req = UNNotificationRequest(identifier: "chorus-compare-\(UUID().uuidString)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req) { error in
+        center.add(req) { error in
             clog("comparison-ready notification posted — error: \(error?.localizedDescription ?? "nil")")
         }
     }

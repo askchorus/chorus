@@ -28,6 +28,9 @@ final class APIChatStore: ObservableObject {
     /// Only this reply may update a provider or finish its current request. Cancelling a Task
     /// is cooperative: an older request can still return after a replacement has started.
     private var activeReplies: [String: UUID] = [:]
+    /// Broadcast round that initiated each reply, so a slow API reply from round A finishing
+    /// during round B (e.g. an `.agent` round that skipped APIs) never marks round B answered.
+    private var replyRounds: [UUID: String] = [:]
     typealias Stream = (APIProvider, [ChatMessage], @escaping @Sendable (String) async -> Void) async throws -> Void
     private let stream: Stream
     private let persistenceURL: URL?
@@ -54,21 +57,33 @@ final class APIChatStore: ObservableObject {
 
     /// Append the user's prompt (optionally with an image, for vision models) and stream the
     /// assistant's reply. Full conversation history is sent each time so the model keeps context.
-    func send(to provider: APIProvider, prompt: String, imagesBase64: [String] = []) {
+    func send(to provider: APIProvider, prompt: String, imagesBase64: [String] = [],
+              broadcastId: String? = nil) {
         let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !p.isEmpty || !imagesBase64.isEmpty else { return }
 
         tasks[provider.id]?.cancel()
 
         var msgs = conversations[provider.id] ?? []
-        if let previous = activeReplies[provider.id],
-           let index = msgs.firstIndex(where: { $0.id == previous }) {
-            msgs[index].isStreaming = false
+        if let previous = activeReplies[provider.id] {
+            // Broadcasts already withdraw replaced panels before creating the new batch; only
+            // direct manual sends from APIPanelView (`broadcastId == nil`) need to withdraw here
+            // (otherwise a `@model` directed follow-up sharing `currentBroadcastId` would delete
+            // the new batch that `broadcast(targets:)` just created).
+            if let prevRound = replyRounds.removeValue(forKey: previous), broadcastId == nil {
+                WebViewStore.shared.withdrawReplacedAPIRequest(id: provider.id, broadcastId: prevRound)
+            }
+            if let index = msgs.firstIndex(where: { $0.id == previous }) {
+                msgs[index].isStreaming = false
+            }
         }
         msgs.append(ChatMessage(role: .user, text: p, imagesBase64: imagesBase64))
         let reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
         msgs.append(reply)
         activeReplies[provider.id] = reply.id
+        if let broadcastId {
+            replyRounds[reply.id] = broadcastId
+        }
         conversations[provider.id] = msgs
         streaming.insert(provider.id)
         WebViewStore.shared.setAPIStreaming(provider.id, true)   // so the all-done net waits on us
@@ -105,7 +120,9 @@ final class APIChatStore: ObservableObject {
     func newChat(_ providerId: String) {
         tasks[providerId]?.cancel()
         tasks[providerId] = nil
-        activeReplies[providerId] = nil
+        if let previous = activeReplies.removeValue(forKey: providerId) {
+            replyRounds.removeValue(forKey: previous)
+        }
         conversations[providerId] = []
         streaming.remove(providerId)
         WebViewStore.shared.discardAPIConversation(id: providerId)
@@ -128,9 +145,10 @@ final class APIChatStore: ObservableObject {
         guard let active = activeReplies[providerId],
               messageId == nil || messageId == active else { return }
         activeReplies[providerId] = nil
+        let roundId = replyRounds.removeValue(forKey: active)
         streaming.remove(providerId)
         tasks[providerId] = nil
-        WebViewStore.shared.handleAPICompletion(id: providerId)   // tell the all-done batch we're done
+        WebViewStore.shared.handleAPICompletion(id: providerId, broadcastId: roundId, isManual: roundId == nil)   // tell the all-done batch we're done
         guard var msgs = conversations[providerId] else { return }
         guard let i = msgs.firstIndex(where: { $0.id == active }) else { return }
         msgs[i].isStreaming = false

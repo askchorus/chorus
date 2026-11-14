@@ -13,13 +13,15 @@ cat >> "$OUT/b.swift" <<EOF
 
 let scripts: [(String, String)] = [
   ("lib", Broadcaster.libScript()),
-  ("injection", Broadcaster.injectionScript(text: "hi \`edge\` \"quote\"\\nline2\\ttab", imagesBase64: ["QUJDREVG"], waitForGeminiUpload: false)),
-  ("injection_wait", Broadcaster.injectionScript(text: "wait-upload variant", imagesBase64: [], waitForGeminiUpload: true)),
+  ("injection", Broadcaster.injectionScript(text: "hi \`edge\` \"quote\"\\nline2\\ttab", imagesBase64: ["QUJDREVG"], waitForGeminiUpload: false, broadcastId: "round-1")),
+  ("injection_wait", Broadcaster.injectionScript(text: "wait-upload variant", imagesBase64: [], waitForGeminiUpload: true, broadcastId: "round-\"edge\"\\n2")),
+  ("armRound", Broadcaster.armBroadcastRoundScript(broadcastId: "round-1")),
   ("watcher", Broadcaster.streamingWatcherScript()),
   ("uploadHiddenClick", Broadcaster.geminiHiddenSelectorClickScript()),
   ("uploadMenuReady", "(async () => {\\n" + Broadcaster.geminiUploadMenuReadyBody() + "\\n})"),
   ("uploadLocate", "(async () => {\\n" + Broadcaster.geminiUploadLocateBody() + "\\n})"),
   ("busy", Broadcaster.busyCheckScript()),
+  ("watchdogProbe", Broadcaster.watchdogProbeScript()),
   ("extract", Broadcaster.extractAnswerScript()),
 ]
 for (name, s) in scripts {

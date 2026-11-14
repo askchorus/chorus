@@ -19,17 +19,27 @@ final class AgentBridge {
 
     private var listener: NWListener?
     private var lastAskAt: Date?
-    private var pending: [(id: UUID, respond: (Result<[AnswerDTO], BridgeError>) -> Void)] = []
 
     /// Minimum gap between agent questions. Deliberately slow: this is the guardrail that keeps
     /// the bridge human-paced no matter what loop the agent is running.
     private let minInterval: TimeInterval = 30
 
+    nonisolated static let defaultPort: UInt16 = 8765
+    nonisolated static let maxHeaderBytes = 16 * 1024
+    nonisolated static let maxBodyBytes = 256 * 1024
+
     struct AnswerDTO: Codable { let key: String; let name: String; let text: String }
-    enum BridgeError: Error { case rateLimited(retryAfter: Int), busy, noPanels, timeout, denied }
+    enum BridgeError: Error { case rateLimited(retryAfter: Int), busy, noPanels, timeout, superseded }
 
     var isEnabled: Bool { UserDefaults.standard.bool(forKey: "agentBridgeEnabled") }
-    var port: UInt16 { UInt16(UserDefaults.standard.object(forKey: "agentBridgePort") as? Int ?? 8765) }
+    var port: UInt16 {
+        Self.validatedPort(UserDefaults.standard.object(forKey: "agentBridgePort") as? Int)
+    }
+
+    nonisolated static func validatedPort(_ raw: Int?) -> UInt16 {
+        guard let raw, (1...65535).contains(raw) else { return defaultPort }
+        return UInt16(raw)
+    }
 
     /// Stable per-install secret; the agent passes it as a bearer token.
     var token: String {
@@ -45,8 +55,10 @@ final class AgentBridge {
         guard listener == nil else { return }
         let params = NWParameters.tcp
         params.requiredInterfaceType = .loopback   // never reachable from the network
-        guard let l = try? NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!) else {
-            clog("[AgentBridge] could not listen on \(port)")
+        let listenPort = port
+        guard let nwPort = NWEndpoint.Port(rawValue: listenPort),
+              let l = try? NWListener(using: params, on: nwPort) else {
+            clog("[AgentBridge] could not listen on \(listenPort)")
             return
         }
         l.newConnectionHandler = { [weak self] conn in
@@ -55,7 +67,7 @@ final class AgentBridge {
         }
         l.start(queue: .main)
         listener = l
-        clog("[AgentBridge] listening on 127.0.0.1:\(port)")
+        clog("[AgentBridge] listening on 127.0.0.1:\(listenPort)")
     }
 
     func stop() {
@@ -73,6 +85,12 @@ final class AgentBridge {
             var buf = buffer
             if let data { buf.append(data) }
             guard let headerEnd = Self.range(of: "\r\n\r\n", in: buf) else {
+                if buf.count > Self.maxHeaderBytes {
+                    MainActor.assumeIsolated {
+                        self.send(status: "431 Request Header Fields Too Large", json: ["error": "headers too large"], on: conn)
+                    }
+                    return
+                }
                 if done { conn.cancel() }
                 else { MainActor.assumeIsolated { self.receive(on: conn, buffer: buf) } }
                 return
@@ -84,8 +102,18 @@ final class AgentBridge {
                 }
                 return
             }
+            guard contentLength <= Self.maxBodyBytes else {
+                MainActor.assumeIsolated {
+                    self.send(status: "413 Payload Too Large", json: ["error": "request body exceeds limit"], on: conn)
+                }
+                return
+            }
             let body = buf[headerEnd.upperBound...]
             guard body.count >= contentLength else {
+                if done {
+                    conn.cancel()
+                    return
+                }
                 MainActor.assumeIsolated { self.receive(on: conn, buffer: buf) }
                 return
             }
@@ -97,9 +125,9 @@ final class AgentBridge {
 
     private func handle(head: String, body: Data, conn: NWConnection) {
         let firstLine = head.split(separator: "\r\n").first.map(String.init) ?? ""
-        let authed = head.lowercased().contains("authorization: bearer \(token)")
+        let authed = Self.isAuthorized(head: head, expectedToken: token)
 
-        guard firstLine.hasPrefix("POST /ask") else {
+        guard firstLine.hasPrefix("POST /ask ") || firstLine == "POST /ask" else {
             return send(status: "404 Not Found", json: ["error": "unknown endpoint"], on: conn)
         }
         guard authed else {
@@ -122,10 +150,10 @@ final class AgentBridge {
                     self.send(status: "429 Too Many Requests",
                               json: ["error": "rate limited — Chorus keeps agent questions human-paced",
                                      "retry_after_seconds": "\(retry)"], on: conn)
-                case .busy:     self.send(status: "409 Conflict", json: ["error": "another question is still running"], on: conn)
-                case .noPanels: self.send(status: "409 Conflict", json: ["error": "no AI panels are open in Chorus"], on: conn)
-                case .timeout:  self.send(status: "504 Gateway Timeout", json: ["error": "the AIs did not finish in time"], on: conn)
-                case .denied:   self.send(status: "403 Forbidden", json: ["error": "the user declined this question"], on: conn)
+                case .busy:       self.send(status: "409 Conflict", json: ["error": "another question is still running"], on: conn)
+                case .noPanels:   self.send(status: "409 Conflict", json: ["error": "no AI panels are open in Chorus"], on: conn)
+                case .superseded: self.send(status: "409 Conflict", json: ["error": "the question was superseded by a new broadcast in Chorus"], on: conn)
+                case .timeout:    self.send(status: "504 Gateway Timeout", json: ["error": "the AIs did not finish in time"], on: conn)
                 }
             }
         }
@@ -147,7 +175,7 @@ final class AgentBridge {
         guard inFlight == nil else { return completion(.failure(.busy)) }
 
         let store = WebViewStore.shared
-        let targets = store.agentTargetKeys()
+        let targets = Set(store.agentTargetKeys())
         guard !targets.isEmpty else { return completion(.failure(.noPanels)) }
 
         let id = UUID()
@@ -155,16 +183,22 @@ final class AgentBridge {
         lastAskAt = Date()
         AgentActivity.shared.note(prompt: prompt)
         store.broadcast(text: prompt, source: .agent)
+        let broadcastId = store.currentBroadcastId
 
-        // Give the panels their usual completion window, then read whatever landed. Answers are
-        // returned RAW, one per panel: the value of asking several AIs is where they disagree, and
-        // pre-digesting that into a summary throws away exactly that signal.
-        store.awaitAgentAnswers(timeout: 240) { [weak self] answers in
+        // Give the panels their usual completion window, then read whatever landed in THIS round.
+        // Answers are returned RAW, one per panel: the value of asking several AIs is where they
+        // disagree, and pre-digesting that into a summary throws away exactly that signal.
+        store.awaitAgentAnswers(targets: targets, broadcastId: broadcastId, timeout: 240) { [weak self] outcome in
             guard let self, self.inFlight == id else { return }
             self.inFlight = nil
             AgentActivity.shared.finish()
-            completion(answers.isEmpty ? .failure(.timeout)
-                                       : .success(answers.map { AnswerDTO(key: $0.key, name: $0.name, text: $0.text) }))
+            switch outcome {
+            case .superseded:
+                completion(.failure(.superseded))
+            case .completed(let answers):
+                completion(answers.isEmpty ? .failure(.timeout)
+                                           : .success(answers.map { AnswerDTO(key: $0.key, name: $0.name, text: $0.text) }))
+            }
         }
     }
 
@@ -184,7 +218,7 @@ final class AgentBridge {
         conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
     }
 
-    private static func range(of needle: String, in data: Data) -> Range<Data.Index>? {
+    nonisolated private static func range(of needle: String, in data: Data) -> Range<Data.Index>? {
         data.range(of: Data(needle.utf8))
     }
 
@@ -197,6 +231,22 @@ final class AgentBridge {
             return count
         }
         return 0
+    }
+
+    /// Match `Authorization: Bearer <token>` with case-insensitive header/scheme names, while
+    /// preserving exact case and full-string equality for the bearer secret itself.
+    nonisolated static func isAuthorized(head: String, expectedToken: String) -> Bool {
+        guard !expectedToken.isEmpty else { return false }
+        var matched = false
+        for line in head.split(separator: "\r\n").dropFirst() {
+            guard line.lowercased().hasPrefix("authorization:") else { continue }
+            let rawValue = line.dropFirst("authorization:".count).trimmingCharacters(in: .whitespaces)
+            guard rawValue.lowercased().hasPrefix("bearer ") else { return false }
+            let provided = rawValue.dropFirst("bearer ".count).trimmingCharacters(in: .whitespaces)
+            guard provided == expectedToken, !matched else { return false }
+            matched = true
+        }
+        return matched
     }
 }
 

@@ -238,7 +238,7 @@ final class LinkRoutingDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
             WebViewStore.shared.recoverIfDeadConversation(webView)
             WebViewStore.shared.recordSessionURL(for: webView)
             WebViewStore.shared.fetchFavicon(for: webView)
-            if let host = webView.url?.host { WebViewStore.shared.clearLoadFailure(host: host) }
+            WebViewStore.shared.clearLoadFailure(webView: webView, host: webView.url?.host ?? "")
         }
     }
 
@@ -257,13 +257,13 @@ final class LinkRoutingDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         let ns = error as NSError
         // -999 is "cancelled": a superseded navigation (SPA redirect, fast reload), not a failure.
         guard ns.code != NSURLErrorCancelled else { return }
-        let host = webView.url?.host
-            ?? (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
-                .flatMap { URL(string: $0)?.host }
-            ?? "?"
         let reason = ns.localizedDescription
         Task { @MainActor in
-            WebViewStore.shared.noteLoadFailure(host: host, reason: reason)
+            let host = webView.url?.host
+                ?? (ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String)
+                    .flatMap { URL(string: $0)?.host }
+                ?? "?"
+            WebViewStore.shared.noteLoadFailure(webView: webView, host: host, reason: reason)
         }
     }
 
@@ -363,30 +363,36 @@ final class JSLogHandler: NSObject, WKScriptMessageHandler {
 final class CompletionScriptHandler: NSObject, WKScriptMessageHandler {
     static let shared = CompletionScriptHandler()
 
-    /// Called on main actor with the page hostname (e.g. "chatgpt.com").
-    var onCompletion: ((String) -> Void)?
-    /// Called on main actor when a host's streaming state changes (true = started,
+    /// Called on main actor with `(webView, host, broadcastId, isManual)`.
+    var onCompletion: ((WKWebView?, String, String?, Bool) -> Void)?
+    /// Called on main actor when a panel's streaming state changes (true = started,
     /// false = timed out). Used to drive the per-panel "thinking" status dot.
-    var onStreamingState: ((String, Bool) -> Void)?
+    var onStreamingState: ((WKWebView?, String, Bool) -> Void)?
+    /// Called on main actor when a broadcast script gives up before sending (`send-failed`),
+    /// allowing `WebViewStore` to withdraw the panel from pending batches instead of leaking sleep.
+    var onSendFailed: ((WKWebView?, String, String?) -> Void)?
 
     private override init() { super.init() }
 
-    nonisolated func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        let senderWebView = message.webView
         guard let body = message.body as? [String: Any],
               let host = body["host"] as? String else { return }
         // Diagnostic-only messages: log but don't count as completion.
         if let diag = body["diagnostic"] as? String {
             chorusLog.notice("[Chorus.Poll] \(host, privacy: .public) — \(diag, privacy: .public)")
             if diag == "streaming-started" {
-                Task { @MainActor in self.onStreamingState?(host, true) }
+                onStreamingState?(senderWebView, host, true)
             } else if diag == "timeout-no-completion" {
-                Task { @MainActor in self.onStreamingState?(host, false) }
+                onStreamingState?(senderWebView, host, false)
+            } else if diag == "send-failed" {
+                onSendFailed?(senderWebView, host, body["broadcastId"] as? String)
             }
             return
         }
-        Task { @MainActor in
-            self.onCompletion?(host)
-        }
+        let broadcastId = body["broadcastId"] as? String
+        let isManual = (body["manual"] as? Bool) == true
+        onCompletion?(senderWebView, host, broadcastId, isManual)
     }
 }
 
@@ -953,7 +959,7 @@ enum Broadcaster {
     ///   - waitForGeminiUpload: when true, the script attaches NO image itself but first waits
     ///     for an externally-supplied image (Gemini's runOpenPanel upload) to finish appearing
     ///     in the composer before typing + sending. Avoids firing send on a half-uploaded image.
-    static func injectionScript(text: String, imagesBase64: [String] = [], imageMime: String = "image/png", waitForGeminiUpload: Bool = false) -> String {
+    static func injectionScript(text: String, imagesBase64: [String] = [], imageMime: String = "image/png", waitForGeminiUpload: Bool = false, broadcastId: String? = nil) -> String {
         let escapedText = text
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -964,6 +970,7 @@ enum Broadcaster {
         let imagesJS = "[" + imagesBase64.map { "\"\($0)\"" }.joined(separator: ",") + "]"
         let mimeJS = "\"\(imageMime)\""
         let waitUploadJS = waitForGeminiUpload ? "true" : "false"
+        let broadcastIdJS = jsStringOrNull(broadcastId)
 
         return """
         \(libScript())
@@ -972,6 +979,23 @@ enum Broadcaster {
           const IMAGES_B64 = \(imagesJS);   // array of base64 PNGs (may be empty)
           const IMAGE_MIME = \(mimeJS);
           const WAIT_UPLOAD = \(waitUploadJS);
+          const BROADCAST_ID = \(broadcastIdJS);
+
+          // Claim ownership and cancel any prior completion poll IMMEDIATELY (before waiting for
+          // input/upload/send), so an earlier round finishing while this round is still preparing
+          // to click Send can never emit a stale completion into the new round.
+          const myRun = (window.__chorusRunSeq = (window.__chorusRunSeq || 0) + 1);
+          window.__chorusSending = myRun;
+          window.__chorusActiveBroadcastId = BROADCAST_ID;
+          if (window.__chorusPoll) { clearInterval(window.__chorusPoll); window.__chorusPoll = null; }
+          const isSuperseded = () => window.__chorusRunSeq !== myRun;
+          const postCompletion = (extra) => {
+            const payload = Object.assign({ host: location.hostname }, extra || {});
+            if (BROADCAST_ID) payload.broadcastId = BROADCAST_ID;
+            try { window.webkit?.messageHandlers?.chorusCompletion?.postMessage(payload); } catch (_) {}
+          };
+
+          try {
 
           // Diagnostic log → Swift (visible in `log show --subsystem com.smiletalker.chorus`).
           const clog = (msg) => {
@@ -1183,11 +1207,16 @@ enum Broadcaster {
             const inputDeadline = Date.now() + 8000;
             while (Date.now() < inputDeadline) {
               await new Promise(r => setTimeout(r, 200));
+              if (isSuperseded()) return 'superseded';
               input = pickFirst(cfg.inputSelectors);
               if (input) break;
             }
           }
-          if (!input && (TEXT || IMAGES_B64.length)) return 'input not found';
+          if (!input && (TEXT || IMAGES_B64.length)) {
+            if (window.__chorusActiveBroadcastId === BROADCAST_ID) window.__chorusActiveBroadcastId = null;
+            postCompletion({ diagnostic: 'send-failed' });
+            return 'input not found';
+          }
 
           // 1) Attach image FIRST (if any)
           // Reason: some composers (Claude) clear the input on paste-with-file.
@@ -1291,10 +1320,13 @@ enum Broadcaster {
               const need = files.length;
               const waitStart = Date.now();
               while (Date.now() - waitStart < 8000) {
+                if (isSuperseded()) return 'superseded';
                 if (attachmentCount() >= baseline + need) break;
                 await new Promise(r => setTimeout(r, 300));
               }
+              if (isSuperseded()) return 'superseded';
               await new Promise(r => setTimeout(r, 500));   // settle
+              if (isSuperseded()) return 'superseded';
               clog('multi-image: ' + (attachmentCount() - baseline) + '/' + need + ' new after ' + (Date.now() - waitStart) + 'ms');
             }
           }
@@ -1313,9 +1345,11 @@ enum Broadcaster {
                                     'button[aria-label*="移除" i]', 'button[aria-label*="删除" i]']));
             const t0 = Date.now();
             while (Date.now() - t0 < 20000) {
+              if (isSuperseded()) return 'superseded';
               if (thumb().length) break;
               await new Promise(r => setTimeout(r, 250));
             }
+            if (isSuperseded()) return 'superseded';
             clog('WAIT_UPLOAD: preview appeared=' + (thumb().length > 0) + ' after ' + (Date.now() - t0) + 'ms');
 
             // Visible upload spinner/progress indicator. Gemini is Angular Material, so the
@@ -1336,12 +1370,16 @@ enum Broadcaster {
             const minWait = 4000, maxWait = 22000;
             const t1 = Date.now();
             while (Date.now() - t1 < maxWait) {
+              if (isSuperseded()) return 'superseded';
               const elapsed = Date.now() - t1;
               if (elapsed >= minWait && spinners().length === 0) break;
               await new Promise(r => setTimeout(r, 300));
             }
+            if (isSuperseded()) return 'superseded';
             clog('WAIT_UPLOAD: finished waiting (spinners=' + spinners().length + ', waited=' + (Date.now() - t1) + 'ms)');
           }
+
+          const wasBusyBeforeSend = window.__chorusLib.isStreaming(true);
 
           // 2) Set text AFTER image is attached.
           //    Use collapse(false) so the cursor lands at the END of any existing
@@ -1373,12 +1411,13 @@ enum Broadcaster {
                 ? HTMLTextAreaElement.prototype
                 : HTMLInputElement.prototype;
               const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-              const currentValue = input.value || '';
-              setter.call(input, currentValue + TEXT);
+              // Replace any stale unsent text in <textarea> (matching the contenteditable branch).
+              setter.call(input, TEXT);
               input.dispatchEvent(new Event('input', { bubbles: true }));
             }
             // Small settle delay so the editor's reactive state catches up before send
             await new Promise(r => setTimeout(r, 150));
+            if (isSuperseded()) return 'superseded';
           }
 
           // 3) Wait for send button to become enabled (image uploads can take 10–20s),
@@ -1389,7 +1428,7 @@ enum Broadcaster {
           let lastBtn = null;
           let clicked = false;
           // What the last answer looked like before this send (see the completion poll).
-          const turnsBefore = window.__chorusLib.turnSignature();
+          let turnsBefore = window.__chorusLib.turnSignature();
 
           // Re-resolve the composer on EVERY use: Angular/React re-render it (Gemini especially),
           // detaching the node captured at the start — a detached node reads as empty and swallows
@@ -1455,16 +1494,13 @@ enum Broadcaster {
             try { el.click(); } catch (_) { el.dispatchEvent(new MouseEvent('click', opts)); }
           };
 
-          const sendLoopStart = Date.now();
-          while (Date.now() < sendDeadline) {
-            // cfg.sendResolve: structural lookup for composers whose send control carries no
-            // identifying attributes at all (Manus). Tried first, then selectors, then a
-            // shadow-DOM-aware deep query.
+          // cfg.sendResolve: structural lookup for composers whose send control carries no
+          // identifying attributes at all (Manus). Tried first, then selectors, then a
+          // shadow-DOM-aware deep query, with Gemini sidebar menu-label collision filtering.
+          const resolveSendBtn = () => {
             let btn = null;
             if (cfg.sendResolve) { try { btn = cfg.sendResolve(); } catch (_) {} }
             btn = btn || pickFirst(cfg.sendSelectors) || deepPickSend();
-            // Backstop against label collisions like Gemini's "More options for <chat titled …
-            // SEND>": clicking a menu opens it instead of sending, and the prompt strands.
             if (btn) {
               const lbl = (btn.getAttribute && btn.getAttribute('aria-label') || '');
               if (/more options|更多选项|options for/i.test(lbl)) {
@@ -1472,6 +1508,13 @@ enum Broadcaster {
                 btn = null;
               }
             }
+            return btn;
+          };
+
+          const sendLoopStart = Date.now();
+          while (Date.now() < sendDeadline) {
+            if (isSuperseded()) return 'superseded';
+            const btn = resolveSendBtn();
             if (btn) {
               lastBtn = btn;
               // Disabled = attribute (real <button>s) OR a 'disabled' CSS class on the element or
@@ -1483,6 +1526,7 @@ enum Broadcaster {
                 || !!(btn.closest && btn.closest('.disabled'))
                 || cls.split(/\\s+/).some(c => c === 'disabled' || c.endsWith('--disabled'));
               if (!isDisabled) {
+                turnsBefore = window.__chorusLib.turnSignature();
                 fullClick(btn);
                 clicked = true;
                 break;
@@ -1502,6 +1546,7 @@ enum Broadcaster {
               break;
             }
             await new Promise(r => setTimeout(r, 200));
+            if (isSuperseded()) return 'superseded';
           }
 
           if (!clicked && lastBtn) {
@@ -1541,7 +1586,9 @@ enum Broadcaster {
             // throttle: these ≤3 checks decide whether to re-send, so accuracy beats the walk cost.
             const sent = () => {
               const empty = composerText() === '';
-              const stop = window.__chorusLib.isStreaming(true);
+              // If a prior turn was already streaming when this broadcast began, the stop button
+              // belongs to that prior turn until our new prompt actually clears the composer.
+              const stop = !wasBusyBeforeSend && window.__chorusLib.isStreaming(true);
               if (empty || stop) {
                 clog('send-verify: accepted (composerEmpty=' + empty + ', stopVisible=' + stop + ')');
                 return true;
@@ -1550,6 +1597,7 @@ enum Broadcaster {
             };
             for (let attempt = 1; attempt <= 3; attempt++) {
               await new Promise(r => setTimeout(r, 1500));
+              if (isSuperseded()) return 'superseded';
               if (sent()) break;   // composer cleared or streaming started → send accepted
               clog('send-verify: still stranded (len=' + composerText().length + ') after wait ' + attempt + ' — retrying');
               const el = liveInput();   // the CURRENT composer, not the possibly-detached original
@@ -1559,13 +1607,15 @@ enum Broadcaster {
                 el.dispatchEvent(new InputEvent('input', { bubbles: true }));
               } catch (_) {}
               await new Promise(r => setTimeout(r, 250));
+              if (isSuperseded()) return 'superseded';
               // The click keeps getting swallowed by Gemini's Angular handler, so ESCALATE through a
               // different send path on each retry (one per attempt, so a method that DID work can't
               // double-post): re-click → full synthetic Enter sequence → submit the enclosing form.
               const kOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
               el.focus();
+              turnsBefore = window.__chorusLib.turnSignature();
               if (attempt === 1) {
-                const btn = pickFirst(cfg.sendSelectors);
+                const btn = resolveSendBtn();
                 if (btn) fullClick(btn);
               } else if (attempt === 2) {
                 el.dispatchEvent(new KeyboardEvent('keydown', kOpts));
@@ -1577,10 +1627,18 @@ enum Broadcaster {
                 el.dispatchEvent(new KeyboardEvent('keyup', kOpts));
               }
             }
+            if (wasBusyBeforeSend && composerText() !== '') {
+              clog('send-verify: GAVE UP — prior turn remained busy and new prompt never sent');
+              if (window.__chorusActiveBroadcastId === BROADCAST_ID) window.__chorusActiveBroadcastId = null;
+              postCompletion({ diagnostic: 'send-failed' });
+              return 'busy-not-sent';
+            }
             if (composerText() !== '' && !window.__chorusLib.isStreaming(true)) {
               clog('send-verify: GAVE UP — text still stranded after 3 escalation retries');
             }
           }
+
+          if (isSuperseded()) return 'superseded';
 
           // 4) Async completion poll. We detect "currently streaming" via EITHER:
           //    (a) a stop/cancel button is present in the composer area, OR
@@ -1619,16 +1677,16 @@ enum Broadcaster {
             const maxWait = 15 * 60 * 1000;   // thinking models (Claude Extra) can run past 5 min
             const pollMs = 800;  // was 500 — halving the tick rate roughly halves poll overhead
             const interval = setInterval(() => {
+              if (isSuperseded()) {
+                clearInterval(interval);
+                if (window.__chorusPoll === interval) window.__chorusPoll = null;
+                return;
+              }
               paintNudge();
 
               if (Date.now() - start > maxWait) {
                 clearInterval(interval); window.__chorusPoll = null;
-                try {
-                  window.webkit?.messageHandlers?.chorusCompletion?.postMessage({
-                    host: location.hostname,
-                    diagnostic: 'timeout-no-completion'
-                  });
-                } catch (_) {}
+                postCompletion({ diagnostic: 'timeout-no-completion' });
                 return;
               }
               const streaming = isStreaming();
@@ -1636,12 +1694,7 @@ enum Broadcaster {
               if (streaming) {
                 idleTicks = 0;
                 if (!wasStreaming) {
-                  try {
-                    window.webkit?.messageHandlers?.chorusCompletion?.postMessage({
-                      host: location.hostname,
-                      diagnostic: 'streaming-started'
-                    });
-                  } catch (_) {}
+                  postCompletion({ diagnostic: 'streaming-started' });
                 }
                 wasStreaming = true;
               } else if (wasStreaming) {
@@ -1654,11 +1707,7 @@ enum Broadcaster {
                   // Response finished — repaint/land per host (Gemini force-repaint burst, others
                   // scroll to the start of the finished answer).
                   finishPaint();
-                  try {
-                    window.webkit?.messageHandlers?.chorusCompletion?.postMessage({
-                      host: location.hostname
-                    });
-                  } catch (_) {}
+                  postCompletion();
                 }
               } else {
                 if (firstLook) {
@@ -1676,9 +1725,7 @@ enum Broadcaster {
                       clearInterval(interval); window.__chorusPoll = null;
                       finishPaint();
                       clog('completion: finished before the first look');
-                      try {
-                        window.webkit?.messageHandlers?.chorusCompletion?.postMessage({ host: location.hostname });
-                      } catch (_) {}
+                      postCompletion();
                       return;
                     }
                   } else {
@@ -1713,11 +1760,7 @@ enum Broadcaster {
                       clearInterval(interval); window.__chorusPoll = null;
                       finishPaint();
                       clog('completion inferred by text-settle (' + Math.round(SETTLE_TICKS * pollMs / 1000) + 's quiet, len=' + len + ')');
-                      try {
-                        window.webkit?.messageHandlers?.chorusCompletion?.postMessage({
-                          host: location.hostname
-                        });
-                      } catch (_) {}
+                      postCompletion();
                     }
                   }
                 }
@@ -1729,6 +1772,9 @@ enum Broadcaster {
           return clicked
             ? (imageAttached ? 'sent (with image)' : 'sent')
             : 'send button not found';
+          } finally {
+            if (window.__chorusSending === myRun) window.__chorusSending = 0;
+          }
         })();
         """
     }
@@ -1804,8 +1850,8 @@ enum Broadcaster {
           };
           const check = () => {
             scheduled = false;
-            // While a broadcast is actively tracking this page, let it own the signal.
-            if (window.__chorusPoll) { was = false; if (confirm) { clearTimeout(confirm); confirm = null; } return; }
+            // While a broadcast is sending or actively polling this page, let it own the signal.
+            if (window.__chorusPoll || window.__chorusSending) { was = false; if (confirm) { clearTimeout(confirm); confirm = null; } return; }
             const now = streaming();
             // Live activity flag for the keep-alive shims: full-rate timer backups only while a
             // response is actually generating; hidden idle pages drop to a slow tick (energy).
@@ -1820,10 +1866,10 @@ enum Broadcaster {
                 // Stop button gone — wait 700ms and re-check before declaring done (flicker guard).
                 confirm = setTimeout(() => {
                   confirm = null;
-                  if (!window.__chorusPoll && !streaming()) {
+                  if (!window.__chorusPoll && !window.__chorusSending && !streaming()) {
                     was = false;
                     L.finishPaint();   // Gemini force-repaint burst / others land at the answer start
-                    post({ host: location.hostname });
+                    post({ host: location.hostname, manual: true });
                   }
                 }, 700);
               }
@@ -2027,13 +2073,43 @@ enum Broadcaster {
         """
     }
 
-    /// Watchdog probe: busy state + answer-text length in one evaluate, as a JSON string.
-    /// The length delta across ticks distinguishes "genuinely frozen mid-stream" from "text
-    /// still growing" and from "finished but the stop button is stuck" while the app is hidden.
+    private static func jsStringOrNull(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "null" }
+        let esc = raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
+        return "\"\(esc)\""
+    }
+
+    /// Synchronously claims a panel for `broadcastId` and cancels any older poll before an out-of-band
+    /// delay (e.g. Gemini's 2.2s file-picker upload sequence) evaluates the main `injectionScript`.
+    static func armBroadcastRoundScript(broadcastId: String?) -> String {
+        let bid = jsStringOrNull(broadcastId)
+        return """
+        (() => {
+          const myRun = (window.__chorusRunSeq = (window.__chorusRunSeq || 0) + 1);
+          window.__chorusSending = myRun;
+          window.__chorusActiveBroadcastId = \(bid);
+          if (window.__chorusPoll) { clearInterval(window.__chorusPoll); window.__chorusPoll = null; }
+        })();
+        """
+    }
+
+    /// Watchdog probe: `[busy, answerLen, activeBroadcastId, preSendInProgress]` as JSON.
+    /// Including `activeBroadcastId` and `preSendInProgress` ensures the native watchdog never
+    /// mistakes an older turn finishing during a new broadcast's pre-send window for the new reply.
     static func watchdogProbeScript() -> String {
         return """
         \(libScript())
-        JSON.stringify([window.__chorusLib.isStreaming(true), window.__chorusLib.activityLen()]);
+        JSON.stringify([
+          window.__chorusLib.isStreaming(true),
+          window.__chorusLib.activityLen(),
+          window.__chorusActiveBroadcastId || null,
+          !!(window.__chorusSending && !window.__chorusPoll)
+        ]);
         """
     }
 

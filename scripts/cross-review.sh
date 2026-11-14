@@ -263,7 +263,8 @@ elif [ "$REVIEWER" = "claude" ]; then
         --tools "Read,Grep,Glob,Bash" \
         --allowedTools "Read,Grep,Glob,Bash(git diff*),Bash(git status*),Bash(git log*),Bash(git show*)" \
         --permission-prompts none \
-        ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} >"$VERDICT_FILE"; then
+        ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} >"$VERDICT_FILE" 2>"$TRACE_LOG"; then
+        cat "$VERDICT_FILE" "$TRACE_LOG" >&2
         echo "❌ Claude review execution failed." >&2
         exit 1
     fi

@@ -2,7 +2,7 @@ import Foundation
 
 /// A user-configured LLM endpoint reached via an OpenAI-compatible chat-completions API.
 /// One format covers OpenAI, DeepSeek, Groq, OpenRouter, SiliconFlow, and local servers
-/// (Ollama / LM Studio). The API key is NOT stored here — it lives in the Keychain, keyed by id.
+/// (Ollama / LM Studio). The API key is NOT stored here — it lives in `KeyStore`, keyed by id.
 struct APIProvider: Identifiable, Codable, Equatable {
     let id: String
     var name: String
@@ -108,7 +108,7 @@ enum APIProviderRegistry {
         UserDefaults.standard.set(s, forKey: storeKey)
     }
 
-    /// Add a provider. Returns false if name/baseURL are unusable. Stores the key in Keychain.
+    /// Add a provider. Returns false if name/baseURL are unusable. Stores the key in `KeyStore`.
     @discardableResult
     static func add(name: String, baseURL: String, model: String, apiKey: String,
                     effort: ReasoningEffort? = nil) -> Bool {

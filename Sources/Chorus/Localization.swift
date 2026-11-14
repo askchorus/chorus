@@ -238,8 +238,8 @@ let L10nTable: [String: [String: String]] = [
     // MARK: Settings — API models
     "settings.section.apiModels": ["zh": "API 模型", "en": "API Models"],
     "settings.api.desc": [
-        "zh": "接入任何 OpenAI 兼容接口（OpenAI / DeepSeek / Groq / OpenRouter / 本地 Ollama 等），和网页 AI 并排。密钥安全存于钥匙串。",
-        "en": "Connect any OpenAI-compatible endpoint (OpenAI / DeepSeek / Groq / OpenRouter / local Ollama…) alongside the web AIs. Keys are stored securely in the Keychain.",
+        "zh": "接入任何 OpenAI 兼容接口（OpenAI / DeepSeek / Groq / OpenRouter / 本地 Ollama 等），和网页 AI 并排。密钥仅存于本机，仅当前账号可读。",
+        "en": "Connect any OpenAI-compatible endpoint (OpenAI / DeepSeek / Groq / OpenRouter / local Ollama…) alongside the web AIs. Keys are stored locally on this Mac (owner-only access).",
     ],
     "settings.api.name": ["zh": "名称", "en": "Name"],
     "settings.api.model": ["zh": "模型", "en": "Model"],
