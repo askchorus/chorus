@@ -3,6 +3,21 @@
     <channel>
         <title>Chorus</title>
         <item>
+            <title>0.2.9</title>
+            <pubDate>Mon, 07 Dec 2026 22:56:48 +0800</pubDate>
+            <sparkle:version>0.2.9</sparkle:version>
+            <sparkle:shortVersionString>0.2.9</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://zhouyixiao.com/chorus/Chorus-0.2.9.dmg" length="7182492" type="application/octet-stream" sparkle:edSignature="xwHS9v4p7tHDgAcqQxFfTIhF9PBpW6I1cH4azid81es4hVRb2Hv4feYQ98e0OkSzu3agqNLOR6Wa5e8SSBElBA=="/>
+            <sparkle:deltas>
+                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.9-0.2.8.delta" sparkle:deltaFrom="0.2.8" length="1143818" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="943248" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="zppNeyU+ez/CtjrbZv5Pskh1sJ1CmVgDE2JglIsGx3HL2QIcbOz2yPwH+IoxJU/41+lGZDGHko0sy+ZqpkOLAg=="/>
+                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.9-0.2.7.delta" sparkle:deltaFrom="0.2.7" length="1162262" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="943248" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="kvA84HJkUsjKX5qnK0GD+yoSnhU8fOn3QDpYxI9ntgLJ6FRlfs/AacxIM/3tbgl8nMUDBs19RI5qfAnJKDltDA=="/>
+                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.9-0.2.6.delta" sparkle:deltaFrom="0.2.6" length="1238326" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="943248" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="d8JEI84BRqrm1nvXXRx59/tk55kjqEuPDhmXPyg4PBuHDY2e1mTMatlGJYfhzK1RfTx0r6CUf7TZYeIA5/X7Dg=="/>
+                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.9-0.2.5.delta" sparkle:deltaFrom="0.2.5" length="1849186" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="t2BMoDtG+3O1E0iKAb9mc8dl9xD9xsNsXyCxfFYH74mpsBK3x6iGa4zpwIPDoZh/1bBJhG/8iKI9GG+zxhrpCA=="/>
+                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.9-0.2.4.delta" sparkle:deltaFrom="0.2.4" length="1893254" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="wTPSGJh1u3btscEEofXHatuznDXSTcVNNwowudyLSX76t/GVGCxJOrHMc59Jf29OX8id1iddeYEgb9Lp0yr2Cg=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>0.2.8</title>
             <pubDate>Wed, 14 Oct 2026 00:39:45 +0800</pubDate>
             <sparkle:version>0.2.8</sparkle:version>
@@ -30,21 +45,6 @@
                 <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.7-0.2.4.delta" sparkle:deltaFrom="0.2.4" length="1583442" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="AfqHZTqOhaqsZr6CV0L21i37qX5tWN1/qNxGjCv3YOrETqEtWTxwAwUuQEOiu8hP/59KAzF2kCoC//JANOtMBQ=="/>
                 <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.7-0.2.3.delta" sparkle:deltaFrom="0.2.3" length="1615498" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="ODXGxaSgAnRJFbLbnZKdzwlUa2d94dTz56B075RZ1RkFpVBAI2cdahXRPC3e0eGPHEEyi0SJrTKRg8zcJ5zLCQ=="/>
                 <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.7-0.2.2.delta" sparkle:deltaFrom="0.2.2" length="1613042" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="jaxCFzmFRK1HeO5S5/d5T0qEoSVUk6/f/If+IUhbWMB4HUR08x14x+LCvu2u42a+o4PxOB2IXtcdymQHTOdhAQ=="/>
-            </sparkle:deltas>
-        </item>
-        <item>
-            <title>0.2.6</title>
-            <pubDate>Sat, 26 Sep 2026 18:14:22 +0800</pubDate>
-            <sparkle:version>0.2.6</sparkle:version>
-            <sparkle:shortVersionString>0.2.6</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://zhouyixiao.com/chorus/Chorus-0.2.6.dmg" length="6779519" type="application/octet-stream" sparkle:edSignature="J9rD0U/GACdCtr4gbiI6NtvLCdJSzFL9a1QQk0F4/3d2swEs6p53cItRgqTq3xYHH8y03NAe3yMDqkLeeAODAw=="/>
-            <sparkle:deltas>
-                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.6-0.2.5.delta" sparkle:deltaFrom="0.2.5" length="1439778" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="C/TMp46jC/HYN2s6D+1DhpcuMOr/G2z7oqMXl8qC6CLjryVS4tcIZuvw3Og8qmxMU9PRPqljY0mLcRgcNBe1Dw=="/>
-                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.6-0.2.4.delta" sparkle:deltaFrom="0.2.4" length="1509398" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="ikeBFDCv9zHFCL9k50iPh6sb54DQdGXWsIgYqgSPlmBPAPDaBrc0QyxajD4L65cf1ZBk2GJ0l4fb6L2ntW/CDg=="/>
-                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.6-0.2.3.delta" sparkle:deltaFrom="0.2.3" length="1545746" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="vnbtA9RREP/39JNuhsZFuYJpLCw3ZFLiXM/lK3iHnNRTi3m3QqKo3dZD69TjpzrOaT1xacLvhzupkaHHecDMDQ=="/>
-                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.6-0.2.2.delta" sparkle:deltaFrom="0.2.2" length="1549626" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="eK7CQuofz4kabQfvnanf458dywoku+tpW4XPsSVeoq29lM79N+s4QvzDnT5xJ3Im6b0XAMyLy6myMt7sYe9DAg=="/>
-                <enclosure url="https://zhouyixiao.com/chorus/Chorus0.2.6-0.2.1.delta" sparkle:deltaFrom="0.2.1" length="1552818" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="977616" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="Lv/r4tUVa6812Z2Et/ubFjeVD8ZhcJ/rPdl7aizcQ2F7mlu17pW4q25PCrzlwtMTuevmrWlHoAaN+pVn6U6+BQ=="/>
             </sparkle:deltas>
         </item>
     </channel>
