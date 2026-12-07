@@ -115,6 +115,7 @@ let L10nTable: [String: [String: String]] = [
 
     // MARK: Panel load failure
     "panel.loadFailed": ["zh": "%@ 加载失败", "en": "%@ failed to load"],
+    "panel.processTerminated": ["zh": "页面意外退出，点重试恢复。", "en": "The web page exited unexpectedly. Click Retry to reload."],
     "panel.loadFailed.hint": [
         "zh": "多为网络或代理问题（该站点在当前线路上不可达）。换个节点后重试。",
         "en": "Usually a network or proxy issue — this site is unreachable on the current route. Switch and retry.",

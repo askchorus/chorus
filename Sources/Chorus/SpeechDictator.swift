@@ -36,8 +36,8 @@ final class SpeechDictator: ObservableObject {
     /// Set when permission was denied, so the UI can hint the user to enable it in System Settings.
     @Published var permissionDenied = false
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale.preferredLanguages.first.map(Locale.init) ?? Locale.current)
-    private let engine = AVAudioEngine()
+    private var recognizer: SFSpeechRecognizer?
+    private var engine: AVAudioEngine?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var onUpdate: ((String) -> Void)?
@@ -45,6 +45,13 @@ final class SpeechDictator: ObservableObject {
     /// True between start() and recording actually beginning — guards the async permission
     /// window so a rapid second tap can't spin up a second task/tap (isRecording is still false then).
     private var starting = false
+
+    private func ensureRecognizer() -> SFSpeechRecognizer? {
+        if let recognizer { return recognizer }
+        let r = SFSpeechRecognizer(locale: Locale.preferredLanguages.first.map(Locale.init) ?? Locale.current)
+        recognizer = r
+        return r
+    }
 
     /// Auto-stop after this many seconds with no new speech (so the mic doesn't listen forever).
     private let silenceTimeout: TimeInterval = 4
@@ -86,9 +93,14 @@ final class SpeechDictator: ObservableObject {
     }
 
     private func beginRecording() {
-        guard let recognizer, recognizer.isAvailable else { abortStart(); return }
+        guard let recognizer = ensureRecognizer(), recognizer.isAvailable else { abortStart(); return }
         committedText = ""
 
+        let engine = self.engine ?? {
+            let e = AVAudioEngine()
+            self.engine = e
+            return e
+        }()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         input.removeTap(onBus: 0)
@@ -102,6 +114,7 @@ final class SpeechDictator: ObservableObject {
             try engine.start()
         } catch {
             chorusLog.notice("[Chorus.Speech] engine start failed: \(error.localizedDescription, privacy: .public)")
+            self.engine = nil
             cleanup()
             abortStart()   // surface the failure so the UI resets (don't leave suppress-auto-hide stuck)
             return
@@ -145,8 +158,11 @@ final class SpeechDictator: ObservableObject {
 
     func stop() {
         guard isRecording else { cleanup(); return }
-        engine.stop()
-        engine.inputNode.removeTap(onBus: 0)
+        if let engine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            self.engine = nil
+        }
         request?.endAudio()
         task?.cancel()
         cleanup()

@@ -17,6 +17,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var cancellables = Set<AnyCancellable>()
+    private var lastStatusSinging: Bool?
+    private var lastObservedMenuBarSetting: Bool?
+    private var lastObservedBridgeSetting: (enabled: Bool, port: UInt16)?
+
+    private lazy var idleStatusIcon: NSImage = {
+        let img = ChorusGlyph.circle(size: 18, filled: true, singing: false)
+        img.accessibilityDescription = "Chorus"
+        return img
+    }()
+
+    private lazy var singingStatusIcon: NSImage = {
+        let img = ChorusGlyph.circle(size: 18, filled: true, singing: true)
+        img.accessibilityDescription = "Chorus"
+        return img
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Force "regular" foreground app status — required for SPM-built executables
@@ -54,14 +69,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         WebViewStore.shared.prepareKeeper()
 
         // Local agent bridge — no-op unless the user turned it on in Settings.
+        let initialBridge = (enabled: AgentBridge.shared.isEnabled, port: AgentBridge.shared.port)
+        lastObservedBridgeSetting = initialBridge
         AgentBridge.shared.syncWithSetting()
 
-        // Start Sparkle at launch so its scheduled background checks run (user consent is asked
-        // once by Sparkle itself); a dev build without a reachable appcast just stays quiet.
-        _ = UpdateManager.shared
-
-        // One line a minute at most, to the local log only — see MemoryHeartbeat for why.
-        MemoryHeartbeat.shared.start()
+        // Defer non-critical background subsystems (Sparkle updater + memory heartbeat) past
+        // Frame 0 so the main window and initial panels become interactive immediately.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            _ = UpdateManager.shared
+            MemoryHeartbeat.shared.start()
+        }
 
         // Debug probes, reachable from outside the app ONLY while the `debugHooksEnabled`
         // default is on (it is off for everyone unless set by hand). Lets a site's automation be
@@ -169,6 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Menu bar: build the status item, keep its icon in sync with streaming state, and
         // add/remove it live when the user toggles the setting.
+        lastObservedMenuBarSetting = showMenuBarIcon
         syncMenuBarVisibility()
         // Both publishers are delivered on the main run loop, so the work is genuinely on the
         // main actor — assumeIsolated lets us call the @MainActor helpers without an async hop.
@@ -179,8 +197,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in MainActor.assumeIsolated {
-                self?.syncMenuBarVisibility()
-                AgentBridge.shared.syncWithSetting()   // toggling the setting starts/stops it live
+                guard let self else { return }
+                let showBar = self.showMenuBarIcon
+                if self.lastObservedMenuBarSetting != showBar {
+                    self.lastObservedMenuBarSetting = showBar
+                    self.syncMenuBarVisibility()
+                }
+                let bridge = (enabled: AgentBridge.shared.isEnabled, port: AgentBridge.shared.port)
+                if self.lastObservedBridgeSetting?.enabled != bridge.enabled
+                    || self.lastObservedBridgeSetting?.port != bridge.port {
+                    self.lastObservedBridgeSetting = bridge
+                    AgentBridge.shared.syncWithSetting()   // toggling or changing port updates it live
+                }
             } }
             .store(in: &cancellables)
     }
@@ -242,6 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
+            lastStatusSinging = nil
         }
     }
 
@@ -272,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.button?.action = #selector(statusItemClicked)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
+        lastStatusSinging = nil
         updateStatusIcon()
     }
 
@@ -299,9 +329,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func updateStatusIcon() {
         // The brand glyph (app-icon circle character). While any AI is answering it sings — the
         // same open mouth the panels' characters show — and closes it when they're all done.
-        let img = ChorusGlyph.circle(size: 18, filled: true, singing: !WebViewStore.shared.streamingKeys.isEmpty)
-        img.accessibilityDescription = "Chorus"
-        statusItem?.button?.image = img
+        let singing = !WebViewStore.shared.streamingKeys.isEmpty
+        guard singing != lastStatusSinging else { return }
+        lastStatusSinging = singing
+        statusItem?.button?.image = singing ? singingStatusIcon : idleStatusIcon
     }
 
     // Refresh the dynamic status line each time the menu opens.

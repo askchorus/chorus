@@ -259,6 +259,35 @@ struct QuickInputView: View {
     @State private var commandResult: String? = nil      // inline preview (definition / help)
     @State private var isAutoDictionary: Bool = false    // true when current prompt produced a dict hit
     @State private var aiFallbackWord: String? = nil     // non-nil → show the "not in dictionaries" clickable actions
+    private var skipInitialCommandLookup: Bool = false
+
+    init(onSubmitCompleted: @escaping () -> Void,
+         onDismiss: @escaping () -> Void,
+         onSizeChange: @escaping (CGSize) -> Void,
+         initialPrompt: String = "",
+         initialImage: NSImage? = nil,
+         initialPastedText: String? = nil,
+         initialDirected: DirectedPrompt.Target? = nil,
+         initialPickerOptions: [DirectedPrompt.Target] = [],
+         initialDictHit: String? = nil,
+         initialDictMiss: String? = nil) {
+        self.onSubmitCompleted = onSubmitCompleted
+        self.onDismiss = onDismiss
+        self.onSizeChange = onSizeChange
+        self._prompt = State(initialValue: initialPrompt)
+        self._attachedImage = State(initialValue: initialImage)
+        self._pastedText = State(initialValue: initialPastedText)
+        self._directedTarget = State(initialValue: initialDirected)
+        self._pickerOptions = State(initialValue: initialPickerOptions)
+        if let hit = initialDictHit {
+            self._commandResult = State(initialValue: hit)
+            self._isAutoDictionary = State(initialValue: true)
+            self.skipInitialCommandLookup = true
+        } else if let miss = initialDictMiss {
+            self._aiFallbackWord = State(initialValue: miss)
+            self.skipInitialCommandLookup = true
+        }
+    }
     @State private var hoveredFallback: String? = nil    // which fallback action row is hovered
     @State private var lookupTask: Task<Void, Never>? = nil   // cancels stale online lookups when prompt changes
     @State private var commandUpdateTask: Task<Void, Never>? = nil  // debounces lookups so fast typing/deleting stays smooth
@@ -293,56 +322,82 @@ struct QuickInputView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let img = attachedImage {
-                HStack(spacing: 6) {
-                    Image(nsImage: img)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 40, height: 40)
-                        .clipped()
-                        .cornerRadius(4)
-                    Button {
-                        attachedImage = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
-                            .foregroundColor(.secondary)
+            if attachedImage != nil || pastedText != nil {
+                HStack(spacing: 8) {
+                    if let img = attachedImage {
+                        HStack(spacing: 7) {
+                            Image(nsImage: img)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 28, height: 28)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                                )
+                            Text(L("composer.imageAttached"))
+                                .font(.chorus(12, .medium))
+                                .foregroundColor(.secondary)
+                            Button { attachedImage = nil } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.secondary.opacity(0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.leading, 5)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.primary.opacity(0.055))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .inset(by: 0.5)
+                                .stroke(Color.primary.opacity(0.09), lineWidth: 1)
+                        )
                     }
-                    .buttonStyle(.plain)
-                    Text(L("composer.imageAttached"))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
+
+                    if let pasted = pastedText {
+                        HStack(spacing: 6) {
+                            Image(systemName: "doc.text.fill")
+                                .font(.system(size: 12))
+                                .foregroundColor(ChorusTheme.brandOrange)
+                            Text(Lf("quick.pastedText", pasted.count))
+                                .font(.chorus(12, .medium))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Button { pastedText = nil } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.secondary.opacity(0.75))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.leading, 9)
+                        .padding(.trailing, 7)
+                        .padding(.vertical, 6)
+                        .background(
+                            CapsuleBox(
+                                fill: Color.primary.opacity(0.055),
+                                stroke: Color.primary.opacity(0.09)
+                            )
+                        )
+                    }
+
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 18)
-                .padding(.top, 10)
+                .padding(.top, 12)
+                .padding(.bottom, -2)
             }
 
-            if let pasted = pastedText {
-                HStack(spacing: 6) {
-                    Image(systemName: "doc.text")
-                        .font(.system(size: 13))
-                        .foregroundColor(.secondary)
-                    Text(Lf("quick.pastedText", pasted.count))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                    Button { pastedText = nil } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
-                            .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    Spacer()
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 10)
-            }
-
-            HStack(alignment: .top, spacing: 13) {
+            HStack(alignment: .top, spacing: 12) {
                 leadingIcon
                     .foregroundColor(.secondary)
-                    .padding(.top, 3)
+                    .padding(.top, 4)
 
                 if let t = directedTarget {
                     DirectedChip(target: t) { directedTarget = nil }
@@ -381,7 +436,7 @@ struct QuickInputView: View {
                         .animation(dictator.isRecording
                                    ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true)
                                    : .default, value: micPulse)
-                        .padding(.top, 3)
+                        .padding(.top, 4)
                 }
                 .buttonStyle(.plain)
                 .help(dictator.permissionDenied ? L("quick.micDenied")
@@ -404,19 +459,16 @@ struct QuickInputView: View {
             .padding(.vertical, 14)
 
             // Chip row — quick-prefix buttons. Shown when the user has either typed
-            // something OR attached an image, and we're not in dictionary-lookup mode.
-            // The chip set switches when an image is attached so the suggestions match
-            // what makes sense for vision input.
-            // Chips show whenever there's text or an image — INCLUDING during a dictionary
-            // hit. Looking a word up and wanting the AIs to expand on it ("解释一下 …") is a
-            // natural combo, so the two shouldn't be mutually exclusive.
-            if !pickerVisible && (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedImage != nil) {
+            // something OR attached an image, and we're in broadcast mode (not /? help).
+            if !pickerVisible
+                && CommandRouter.route(prompt) == .broadcast
+                && (!prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedImage != nil) {
                 // Fallbacks are resolved against the CURRENT input so the suggested prefix
                 // matches the language of what's being asked (see defaultChipPrompts).
                 let chips = attachedImage != nil
                     ? parseChipList(imageChipsRaw, fallback: imageChipPrompts(for: prompt))
                     : parseChipList(textChipsRaw, fallback: defaultChipPrompts(for: prompt))
-                HStack(spacing: 8) {
+                FlowLayout(spacing: 8) {
                     ForEach(chips, id: \.self) { chip in
                         Button {
                             // Tapping a chip is an explicit "broadcast" intent — leave any
@@ -427,14 +479,15 @@ struct QuickInputView: View {
                             submit()
                         } label: {
                             Text(chip)
-                                .font(.system(size: 12))
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
                                 .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
+                                .padding(.vertical, 5.5)
                                 .background(
-                                    Capsule().fill(Color.primary.opacity(hoveredChip == chip ? 0.15 : 0.07))
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(Color.primary.opacity(hoveredChip == chip ? 0.12 : 0.05))
+                                    CapsuleBox(
+                                        fill: Color.primary.opacity(hoveredChip == chip ? 0.14 : 0.065),
+                                        stroke: Color.primary.opacity(hoveredChip == chip ? 0.16 : 0.09)
+                                    )
                                 )
                         }
                         .buttonStyle(.plain)
@@ -444,10 +497,10 @@ struct QuickInputView: View {
                         }
                         .animation(.easeOut(duration: 0.12), value: hoveredChip)
                     }
-                    Spacer()
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 18)
-                .padding(.bottom, 10)
+                .padding(.bottom, 12)
             }
 
             // @-mention list — drops out below the field while "@…" is being typed. The panel
@@ -476,18 +529,18 @@ struct QuickInputView: View {
                 Divider()
                 VStack(alignment: .leading, spacing: 0) {
                     Text(Lf("quick.notInDict", word))
-                        .font(.chorus(14))
+                        .font(.system(size: 14, weight: .medium))
                         .foregroundColor(.secondary)
                         .padding(.horizontal, 18)
-                        .padding(.top, 12)
+                        .padding(.vertical, 12)
                     actionFooter
                 }
             } else if let result = commandResult, !result.isEmpty {
                 // Other inline output (e.g. help text): plain, no footer.
                 Divider()
                 Text(result)
-                    .font(.system(size: 14))
-                    .lineSpacing(4)
+                    .font(.system(size: 13.5))
+                    .lineSpacing(4.5)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 18)
@@ -541,11 +594,14 @@ struct QuickInputView: View {
                 updateCommandResult()
             }
         }
+        .onChange(of: attachedImage) { _ in updateCommandResult() }
+        .onChange(of: pastedText) { _ in updateCommandResult() }
+        .onChange(of: directedTarget) { _ in updateCommandResult() }
         .onAppear {
             focused = true
             installMonitors()
             loadClipboardIfEnabled()
-            updateCommandResult()
+            if !skipInitialCommandLookup { updateCommandResult() }
         }
         .onDisappear { removeMonitors(); dictator.stop() }
         // Re-load clipboard only when this notification follows a fresh show() call —
@@ -717,6 +773,11 @@ struct QuickInputView: View {
             isAutoDictionary = false
 
         case .broadcast:
+            guard attachedImage == nil, pastedText == nil, directedTarget == nil else {
+                commandResult = nil
+                isAutoDictionary = false
+                return
+            }
             let candidate = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard isLikelyDictionaryQuery(candidate) else {
                 commandResult = nil

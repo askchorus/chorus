@@ -16,6 +16,7 @@ final class VoteStore: ObservableObject {
     @Published private(set) var currentWinner: String? = nil
 
     private var pending: RoundVote? = nil
+    private var cachedVotes: [RoundVote]? = nil
 
     struct RoundVote: Codable {
         var v = 1
@@ -77,13 +78,19 @@ final class VoteStore: ObservableObject {
     }
 
     func allVotes() -> [RoundVote] {
+        if let cachedVotes { return cachedVotes }
         guard let url = Self.url, let data = try? Data(contentsOf: url),
-              let text = String(data: data, encoding: .utf8) else { return [] }
+              let text = String(data: data, encoding: .utf8) else {
+            cachedVotes = []
+            return []
+        }
         let dec = JSONDecoder()
-        return text.split(separator: "\n").compactMap { line in
+        let parsed: [RoundVote] = text.split(separator: "\n").compactMap { line in
             guard let d = line.data(using: .utf8) else { return nil }
             return try? dec.decode(RoundVote.self, from: d)
         }
+        cachedVotes = parsed
+        return parsed
     }
 
     // MARK: Storage — append-only JSONL (a torn last line is the only possible loss)
@@ -97,6 +104,7 @@ final class VoteStore: ObservableObject {
     }
 
     private func append(_ v: RoundVote) {
+        if cachedVotes != nil { cachedVotes?.append(v) }
         guard let url = Self.url,
               let data = try? JSONEncoder().encode(v),
               let line = (String(data: data, encoding: .utf8).map { $0 + "\n" })?.data(using: .utf8) else { return }
@@ -109,9 +117,13 @@ final class VoteStore: ObservableObject {
         }
     }
 
-    private static func now() -> String {
+    private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
-        return f.string(from: Date())
+        return f
+    }()
+
+    private static func now() -> String {
+        isoFormatter.string(from: Date())
     }
 }

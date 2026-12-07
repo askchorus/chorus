@@ -267,19 +267,28 @@ final class LinkRoutingDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    /// Drop per-webview bookkeeping when a panel is torn down so identifiers never accumulate.
+    func forget(_ webView: WKWebView) {
+        let id = ObjectIdentifier(webView)
+        lastReloadAt.removeValue(forKey: id)
+        loggedUserAgent.remove(id)
+    }
+
     // WebContent process crashed (panel goes blank). Auto-reload so it self-heals, but skip
-    // if we just reloaded (<10s) to avoid a tight crash loop.
+    // if we just reloaded (<10s) to avoid a tight crash loop — and always notify WebViewStore
+    // so stuck streaming/batch state clears and crash-looped panels show a Retry card.
     nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Task { @MainActor in
             let id = ObjectIdentifier(webView)
             let now = Date()
             if let last = self.lastReloadAt[id], now.timeIntervalSince(last) < 10 {
                 chorusLog.notice("[Chorus.WebKit] content process terminated again <10s — skipping reload (crash-loop guard)")
+                WebViewStore.shared.handleWebContentTerminated(webView, shouldAutoReload: false)
                 return
             }
             self.lastReloadAt[id] = now
             chorusLog.notice("[Chorus.WebKit] content process terminated for \(webView.url?.host ?? "?", privacy: .public) — reloading")
-            webView.reload()
+            WebViewStore.shared.handleWebContentTerminated(webView, shouldAutoReload: true)
         }
     }
 
@@ -399,53 +408,58 @@ final class CompletionScriptHandler: NSObject, WKScriptMessageHandler {
 /// Builds and caches WKWebViews. Used by `WebViewStore` to keep webview instances
 /// alive across SwiftUI view rebuilds.
 enum WebViewFactory {
+    /// Pre-allocated user scripts so creating or refreshing a panel does zero string/JSON work.
+    @MainActor private static let keepAliveUserScript = WKUserScript(
+        source: Broadcaster.keepAliveScript(),
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: true
+    )
+    @MainActor private static let streamingWatcherUserScript = WKUserScript(
+        source: Broadcaster.streamingWatcherScript(),
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+    @MainActor private static let warmTintUserScript = WKUserScript(
+        source: Broadcaster.warmTintAddJS,
+        injectionTime: .atDocumentEnd,
+        forMainFrameOnly: true
+    )
+    /// Injected at `.atDocumentStart` so hidden sidebars/headers never lay out or flash (zero FOUC).
+    @MainActor private static let focusUserScript = WKUserScript(
+        source: FocusMode.addJS,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: true
+    )
+
+    @MainActor private static var didPrewarm = false
+
+    /// Warm WebKit's Networking XPC daemon and cached Safari UA off the Frame-0 launch path.
+    @MainActor static func prewarm() {
+        guard !didPrewarm else { return }
+        didPrewarm = true
+        _ = SafariUserAgent.applicationName
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { _ in }
+    }
+
     /// Adds the page scripts every panel runs, per the current settings. Re-run (after
     /// `removeAllUserScripts()`) when a setting that shapes them changes — see `refreshScripts` —
     /// otherwise a toggle would last only until the page's next navigation.
     @MainActor
     static func installUserScripts(_ ucc: WKUserContentController, focus: Bool) {
-        // Keep-alive shims, installed BEFORE any page code runs. The WKPreferences knobs unfreeze
-        // page TIMERS for a minimized window, but rendering-tied APIs stay engine-suspended and
-        // sites also self-pause when they see the page hidden. Live logs: Kimi (timer-driven)
-        // streamed fine while minimized; Claude (rAF-driven pipeline) sat frozen mid-generation
-        // until APP didUnhide, then completed within ~1s. Two shims:
-        //  - requestAnimationFrame falls back to a 16ms setTimeout whenever the page is hidden
-        //    (timers run thanks to the knobs), so rAF-gated stream rendering keeps flowing.
-        //  - document.visibilityState/hidden report "visible" and visibilitychange is swallowed,
-        //    so sites' own "pause while hidden" logic never engages.
-        ucc.addUserScript(
-            WKUserScript(source: Broadcaster.keepAliveScript(),
-                         injectionTime: .atDocumentStart,
-                         forMainFrameOnly: true)
-        )
+        // Keep-alive shims, installed BEFORE any page code runs.
+        ucc.addUserScript(keepAliveUserScript)
 
-        // Persistent streaming watcher (auto-runs on every page load): a lightweight,
-        // event-driven MutationObserver that reports streaming start/finish even for messages
-        // the user sends manually inside a panel (not just our broadcasts). Drives the menu-bar
-        // icon + card pulse; never triggers notifications (manual sends aren't broadcast batches).
-        ucc.addUserScript(
-            WKUserScript(source: Broadcaster.streamingWatcherScript(),
-                         injectionTime: .atDocumentEnd,
-                         forMainFrameOnly: true)
-        )
+        // Persistent streaming watcher (auto-runs on every page load).
+        ucc.addUserScript(streamingWatcherUserScript)
 
-        // Optional cosmetic warm tint: re-applied on every load (incl. SPA new-chat) so the
-        // official pages lean toward the app's cream tone. Off → no script injected at all.
+        // Optional cosmetic warm tint: re-applied on every load (incl. SPA new-chat).
         if ChorusTheme.warmPages {
-            ucc.addUserScript(
-                WKUserScript(source: Broadcaster.warmTintAddJS,
-                             injectionTime: .atDocumentEnd,
-                             forMainFrameOnly: true)
-            )
+            ucc.addUserScript(warmTintUserScript)
         }
 
-        // Focus mode: hide the site's own top bar, input box and disclaimer (see FocusMode).
+        // Focus mode: hide the site's own top bar, input box and disclaimer from byte 0.
         if focus {
-            ucc.addUserScript(
-                WKUserScript(source: FocusMode.addJS,
-                             injectionTime: .atDocumentEnd,
-                             forMainFrameOnly: true)
-            )
+            ucc.addUserScript(focusUserScript)
         }
     }
 
@@ -570,6 +584,23 @@ enum WebViewFactory {
     }
 }
 
+/// Fast lossless PNG encoding directly from CGImage, avoiding a ~60 MB uncompressed
+/// `tiffRepresentation` intermediate buffer on Retina screenshots.
+extension NSImage {
+    func chorusPNGData() -> Data? {
+        var rect = NSRect(origin: .zero, size: size)
+        if let cg = cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                return png
+            }
+        }
+        guard let tiff = tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff) else { return nil }
+        return bitmap.representation(using: .png, properties: [:])
+    }
+}
+
 enum Broadcaster {
     /// Shared JS helpers, installed as `window.__chorusLib`. Every generated script embeds this
     /// at its top (assignment is idempotent — latest evaluation wins), so there is exactly ONE
@@ -593,86 +624,150 @@ enum Broadcaster {
           window.__chorusKeepAlive = true;
 
           // REAL hidden state (prototype getter, captured before masking the instance) — the rAF
-          // shim needs the truth even though page code sees "visible".
+          // shim and paintNudge need the truth even though page code sees "visible".
           const protoHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
           const realHidden = () => {
             try { return protoHidden && protoHidden.get ? !!protoHidden.get.call(document) : false; }
             catch (_) { return false; }
           };
+          window.__chorusRealHidden = realHidden;
 
           // Mask visibility on the instance (prototype stays intact for realHidden()).
           try {
             Object.defineProperty(document, 'visibilityState', { get: () => 'visible', configurable: true });
             Object.defineProperty(document, 'hidden', { get: () => false, configurable: true });
           } catch (_) {}
-          // Swallow visibilitychange before site handlers (we're registered first at documentStart).
-          const swallow = (e) => { try { e.stopImmediatePropagation(); } catch (_) {} };
-          document.addEventListener('visibilitychange', swallow, true);
-          window.addEventListener('visibilitychange', swallow, true);
 
-          // rAF dual-drive: schedule the native callback AND a timer backup; first to fire wins.
-          // Visible → native wins at vsync (backup no-ops). Hidden → native is suspended, the
-          // 16ms timer drives the chain. Transition frames can't stall: the pending pair's backup
-          // fires within 100ms and the next request re-evaluates hiddenness.
+          // rAF / rIC dual-drive with zero per-frame timer overhead while visible:
+          // - Visible: schedule ONLY native rAF/rIC (zero setTimeout/clearTimeout churn at 120Hz).
+          //   A single shared rescue interval runs only while callbacks are in flight and fires
+          //   any stalled callback (>200ms) or immediately when visibilitychange flips to hidden.
+          // - Hidden: immediate setTimeout backup (16ms while streaming, 750ms while idle).
           const nativeRAF = window.requestAnimationFrame.bind(window);
           const nativeCAF = window.cancelAnimationFrame.bind(window);
           let seq = 1;
-          const pending = new Map();   // shimId → {n: nativeId, t: timerId}
+          const pending = new Map();     // shimId → { n, t, cb, armedAt }
+          const ricPending = new Map();  // shimId → { n, t, cb, armedAt }
+          let rescueTimer = 0;
+
+          const stopRescueIfIdle = () => {
+            if (rescueTimer && pending.size === 0 && ricPending.size === 0) {
+              clearInterval(rescueTimer);
+              rescueTimer = 0;
+            }
+          };
+
+          const fireRAF = (id, ts) => {
+            const p = pending.get(id);
+            if (!p) return;
+            pending.delete(id);
+            if (p.n) { try { nativeCAF(p.n); } catch (_) {} }
+            if (p.t) clearTimeout(p.t);
+            stopRescueIfIdle();
+            try { p.cb(ts); } catch (_) {}
+          };
+
+          const nativeRIC = typeof window.requestIdleCallback === 'function'
+            ? window.requestIdleCallback.bind(window) : null;
+          const nativeCIC = typeof window.cancelIdleCallback === 'function'
+            ? window.cancelIdleCallback.bind(window) : (() => {});
+
+          const fireRIC = (id, deadline) => {
+            const p = ricPending.get(id);
+            if (!p) return;
+            ricPending.delete(id);
+            if (p.n) { try { nativeCIC(p.n); } catch (_) {} }
+            if (p.t) clearTimeout(p.t);
+            stopRescueIfIdle();
+            try { p.cb(deadline || { didTimeout: true, timeRemaining: () => 50 }); } catch (_) {}
+          };
+
+          const rescueStalled = (forceHidden) => {
+            if (pending.size === 0 && ricPending.size === 0) { stopRescueIfIdle(); return; }
+            const now = Date.now();
+            const hidden = forceHidden || realHidden();
+            for (const [id, p] of [...pending]) {
+              if (hidden || (now - p.armedAt >= 200)) {
+                fireRAF(id, performance.now());
+              }
+            }
+            for (const [id, p] of [...ricPending]) {
+              if (hidden || (now - p.armedAt >= 500)) {
+                fireRIC(id, null);
+              }
+            }
+            stopRescueIfIdle();
+          };
+
+          const ensureRescueTimer = () => {
+            if (!rescueTimer) rescueTimer = setInterval(() => rescueStalled(false), 250);
+          };
+
+          // Swallow visibilitychange before site handlers (we're registered first at documentStart),
+          // and rescue any in-flight visible rAF/rIC callbacks the moment the page becomes hidden.
+          const swallow = (e) => {
+            try { e.stopImmediatePropagation(); } catch (_) {}
+            if (realHidden() && (pending.size > 0 || ricPending.size > 0)) {
+              setTimeout(() => rescueStalled(true), 16);
+            }
+          };
+          document.addEventListener('visibilitychange', swallow, true);
+          window.addEventListener('visibilitychange', swallow, true);
+
           window.requestAnimationFrame = (cb) => {
             const id = -(seq++);   // negative: never collides with native ids
-            let done = false;
-            const fire = (ts) => {
-              if (done) return;
-              done = true;
-              const p = pending.get(id);
-              pending.delete(id);
-              if (p) { try { nativeCAF(p.n); } catch (_) {} clearTimeout(p.t); }
-              try { cb(ts); } catch (_) {}
-            };
-            const n = nativeRAF((ts) => fire(ts));
-            const t = setTimeout(() => fire(performance.now()),
-              realHidden() ? (window.__chorusStreamingActive ? 16 : 750) : 100);
-            pending.set(id, { n, t });
+            const hidden = realHidden();
+            const entry = { n: 0, t: 0, cb, armedAt: Date.now() };
+            pending.set(id, entry);
+            entry.n = nativeRAF((ts) => fireRAF(id, ts));
+            if (hidden) {
+              entry.t = setTimeout(() => fireRAF(id, performance.now()),
+                window.__chorusStreamingActive ? 16 : 750);
+            } else {
+              ensureRescueTimer();
+            }
             return id;
           };
           window.cancelAnimationFrame = (id) => {
             if (typeof id === 'number' && id < 0) {
               const p = pending.get(id);
-              pending.delete(id);
-              if (p) { try { nativeCAF(p.n); } catch (_) {} clearTimeout(p.t); }
+              if (p) {
+                pending.delete(id);
+                if (p.n) { try { nativeCAF(p.n); } catch (_) {} }
+                if (p.t) clearTimeout(p.t);
+                stopRescueIfIdle();
+              }
               return;
             }
             nativeCAF(id);
           };
 
           // requestIdleCallback is suspended for hidden pages the same way rAF is — back it with
-          // a timer so idle-scheduled work (React scheduler et al.) keeps draining while hidden.
-          if (typeof window.requestIdleCallback === 'function') {
-            const nativeRIC = window.requestIdleCallback.bind(window);
-            const nativeCIC = (window.cancelIdleCallback || (() => {})).bind(window);
-            const ricPending = new Map();
+          // a timer while hidden, and use the zero-timer visible fast path otherwise.
+          if (nativeRIC) {
             window.requestIdleCallback = (cb, opts) => {
               const id = -(seq++);
-              let done = false;
-              const fire = (deadline) => {
-                if (done) return;
-                done = true;
-                const p = ricPending.get(id);
-                ricPending.delete(id);
-                if (p) { try { nativeCIC(p.n); } catch (_) {} clearTimeout(p.t); }
-                try { cb(deadline || { didTimeout: true, timeRemaining: () => 50 }); } catch (_) {}
-              };
-              const n = nativeRIC((d) => fire(d), opts);
-              const t = setTimeout(() => fire(null),
-              realHidden() ? (window.__chorusStreamingActive ? 50 : 1200) : 400);
-              ricPending.set(id, { n, t });
+              const hidden = realHidden();
+              const entry = { n: 0, t: 0, cb, armedAt: Date.now() };
+              ricPending.set(id, entry);
+              entry.n = nativeRIC((d) => fireRIC(id, d), opts);
+              if (hidden) {
+                entry.t = setTimeout(() => fireRIC(id, null),
+                  window.__chorusStreamingActive ? 50 : 1200);
+              } else {
+                ensureRescueTimer();
+              }
               return id;
             };
             window.cancelIdleCallback = (id) => {
               if (typeof id === 'number' && id < 0) {
                 const p = ricPending.get(id);
-                ricPending.delete(id);
-                if (p) { try { nativeCIC(p.n); } catch (_) {} clearTimeout(p.t); }
+                if (p) {
+                  ricPending.delete(id);
+                  if (p.n) { try { nativeCIC(p.n); } catch (_) {} }
+                  if (p.t) clearTimeout(p.t);
+                  stopRescueIfIdle();
+                }
                 return;
               }
               nativeCIC(id);
@@ -698,7 +793,7 @@ enum Broadcaster {
 
     static func libScript() -> String {
         return """
-        window.__chorusLib = (() => {
+        window.__chorusLib = window.__chorusLib || (() => {
           const isGemini = location.hostname.includes('gemini');
 
           const STOP_SELECTORS = [
@@ -721,23 +816,45 @@ enum Broadcaster {
             'button[aria-label*="중지" i]',
             'button[aria-label*="停止生成" i]',
           ];
+          const STOP_JOINED = STOP_SELECTORS.join(',');
+
+          const pushShadowRoots = (root, stack) => {
+            try {
+              const tw = document.createTreeWalker(root, 1 /* NodeFilter.SHOW_ELEMENT */);
+              let node;
+              while ((node = tw.nextNode())) {
+                if (node.shadowRoot) stack.push(node.shadowRoot);
+              }
+            } catch (_) {
+              try {
+                for (const el of root.querySelectorAll('*')) if (el.shadowRoot) stack.push(el.shadowRoot);
+              } catch (_) {}
+            }
+          };
 
           // Query light DOM + every shadow root (Polymer/Lit sites like Gemini hide the composer
           // file input and stop button inside web components). Returns a deduped array.
           const deepQueryAll = (selectors) => {
             const results = [];
+            const joined = selectors && selectors.length ? selectors.join(',') : '';
             const stack = [document];
             while (stack.length) {
               const root = stack.pop();
               if (!root) continue;
-              for (const sel of selectors) {
+              if (joined) {
                 try {
-                  const found = root.querySelectorAll?.(sel);
+                  const found = root.querySelectorAll?.(joined);
                   if (found) for (const el of found) results.push(el);
-                } catch (_) {}
+                } catch (_) {
+                  for (const sel of selectors) {
+                    try {
+                      const found = root.querySelectorAll?.(sel);
+                      if (found) for (const el of found) results.push(el);
+                    } catch (_) {}
+                  }
+                }
               }
-              let all; try { all = root.querySelectorAll('*'); } catch (_) { all = []; }
-              for (const el of all) if (el.shadowRoot) stack.push(el.shadowRoot);
+              pushShadowRoots(root, stack);
             }
             return [...new Set(results)];
           };
@@ -756,11 +873,16 @@ enum Broadcaster {
           };
 
           const lightScan = () => {
-            for (const sel of STOP_SELECTORS) {
-              try { for (const el of document.querySelectorAll(sel)) if (isReallyVisible(el)) return el; }
-              catch (_) {}
+            try {
+              for (const el of document.querySelectorAll(STOP_JOINED)) if (isReallyVisible(el)) return el;
+              return null;
+            } catch (_) {
+              for (const sel of STOP_SELECTORS) {
+                try { for (const el of document.querySelectorAll(sel)) if (isReallyVisible(el)) return el; }
+                catch (_) {}
+              }
+              return null;
             }
-            return null;
           };
           // Shadow-aware scan, short-circuits on the first visible match.
           const deepScan = () => {
@@ -768,32 +890,44 @@ enum Broadcaster {
             while (stack.length) {
               const root = stack.pop();
               if (!root) continue;
-              for (const sel of STOP_SELECTORS) {
-                try { for (const el of root.querySelectorAll(sel)) if (isReallyVisible(el)) return el; }
-                catch (_) {}
+              try {
+                for (const el of root.querySelectorAll(STOP_JOINED)) if (isReallyVisible(el)) return el;
+              } catch (_) {
+                for (const sel of STOP_SELECTORS) {
+                  try { for (const el of root.querySelectorAll(sel)) if (isReallyVisible(el)) return el; }
+                  catch (_) {}
+                }
               }
-              let all; try { all = root.querySelectorAll('*'); } catch (_) { all = []; }
-              for (const el of all) if (el.shadowRoot) stack.push(el.shadowRoot);
+              pushShadowRoots(root, stack);
             }
             return null;
           };
 
           let stopEl = null;       // cached visible stop button
           let lastDeepWalk = 0;    // throttle for Gemini's expensive whole-tree walk
+          let confirmUntil = 0;    // unthrottled window after losing stopEl so 2-tick flicker guards do real scans
           const isStreaming = (force) => {
-            if (stopEl && stopEl.isConnected && isReallyVisible(stopEl)) return true;
+            if (stopEl && stopEl.isConnected && isReallyVisible(stopEl)) {
+              confirmUntil = 0;
+              return true;
+            }
             const hadCache = !!stopEl;
             stopEl = null;
             const light = lightScan();
-            if (light) { stopEl = light; return true; }
+            if (light) { stopEl = light; confirmUntil = 0; return true; }
             if (!isGemini) return false;
-            // Deep walk: skip if throttled — unless forced, or the cache was JUST lost (a real
-            // state transition deserves an immediate confirm so "done" isn't declared late/early).
+            // Deep walk: skip if throttled — unless forced, the cache was JUST lost, or we are
+            // inside the brief confirmation window after losing a live stop button.
             const now = Date.now();
-            if (!force && !hadCache && now - lastDeepWalk < 2500) return false;
+            if (!force && !hadCache && now >= confirmUntil && now - lastDeepWalk < 2500) return false;
             lastDeepWalk = now;
             stopEl = deepScan();
-            return !!stopEl;
+            if (stopEl) {
+              confirmUntil = 0;
+              return true;
+            }
+            if (hadCache) confirmUntil = now + 3000;
+            return false;
           };
 
           // Keep the view pinned to the streaming response — only when already near the bottom,
@@ -870,12 +1004,16 @@ enum Broadcaster {
             } catch (_) {}
           };
           // Per-tick nudge for occluded windows (IntersectionObserver lazy rendering skips
-          // offscreen content until a scroll pokes it). Net-zero scroll, harmless.
+          // offscreen content until a scroll pokes it). Keep scrollTo jitter hidden-only while
+          // preserving Gemini's virtualized-list repaint across foreground/keeper broadcasts.
           const paintNudge = () => {
             try {
-              const sx = window.scrollX, sy = window.scrollY;
-              window.scrollTo(sx, sy + 0.1);
-              window.scrollTo(sx, sy);
+              const hidden = !!(window.__chorusRealHidden && window.__chorusRealHidden());
+              if (hidden) {
+                const sx = window.scrollX, sy = window.scrollY;
+                window.scrollTo(sx, sy + 0.1);
+                window.scrollTo(sx, sy);
+              }
               if (isGemini) geminiRepaint(); else followBottom();
             } catch (_) {}
           };
@@ -895,6 +1033,7 @@ enum Broadcaster {
             const h = location.hostname;
             if (h.includes('kimi') || h.includes('moonshot')) return document.querySelectorAll('.segment.segment-assistant, .segment-assistant');
             if (h.includes('manus')) return null;
+            if (h.includes('gemini')) return document.querySelectorAll('model-response, message-content, .model-response-text, .markdown');
             // ChatGPT's 2026 answers are "MarkdownRoot-…" blocks (capital M — the class match
             // below is case-sensitive and missed them); they carry this attribute instead.
             return document.querySelectorAll('.ds-markdown, .markdown, [class*="markdown"], [data-markdown-text-style="assistant-message"]');
@@ -934,6 +1073,9 @@ enum Broadcaster {
                 // sit still while a long code block streamed below it, and read as finished.
                 const ms = document.querySelectorAll('.ds-message');
                 el = ms[ms.length - 1];
+              } else if (h.includes('gemini')) {
+                const ns = document.querySelectorAll('model-response, message-content, .model-response-text, .markdown');
+                el = ns[ns.length - 1];
               } else {
                 const ns = document.querySelectorAll('.ds-markdown, .markdown, [class*="markdown"], [data-markdown-text-style="assistant-message"]');
                 el = ns[ns.length - 1];
@@ -1224,14 +1366,21 @@ enum Broadcaster {
           // and text inserted afterwards lands cleanly in the empty editor.
           let imageAttached = false;
           if (IMAGES_B64.length) {
-            // Decode each base64 → File.
+            // Decode each base64 → File using native DataURL decoding (10–20× faster than a
+            // JS byte loop on multi-MB Retina screenshots), with atob fallback.
             const ext = IMAGE_MIME.split('/')[1] || 'png';
-            const files = IMAGES_B64.map((b64, i) => {
-              const byteString = atob(b64);
-              const bytes = new Uint8Array(byteString.length);
-              for (let j = 0; j < byteString.length; j++) bytes[j] = byteString.charCodeAt(j);
-              return new File([new Blob([bytes], { type: IMAGE_MIME })], `pasted-${i}.${ext}`, { type: IMAGE_MIME });
-            });
+            const files = await Promise.all(IMAGES_B64.map(async (b64, i) => {
+              try {
+                const res = await fetch('data:' + IMAGE_MIME + ';base64,' + b64);
+                const blob = await res.blob();
+                return new File([blob], `pasted-${i}.${ext}`, { type: IMAGE_MIME });
+              } catch (_) {
+                const byteString = atob(b64);
+                const bytes = new Uint8Array(byteString.length);
+                for (let j = 0; j < byteString.length; j++) bytes[j] = byteString.charCodeAt(j);
+                return new File([new Blob([bytes], { type: IMAGE_MIME })], `pasted-${i}.${ext}`, { type: IMAGE_MIME });
+              }
+            }));
 
             const method = cfg.uploadMethod || 'paste';
 
@@ -1596,9 +1745,16 @@ enum Broadcaster {
               return false;
             };
             for (let attempt = 1; attempt <= 3; attempt++) {
-              await new Promise(r => setTimeout(r, 1500));
-              if (isSuperseded()) return 'superseded';
-              if (sent()) break;   // composer cleared or streaming started → send accepted
+              // Sliced wait preserves the full 1500ms patience before retrying a slow editor,
+              // while normal sends (which clear the composer in ~30ms) break out in 60ms.
+              const slices = attempt === 1 ? [60, 140, 300, 500, 500] : [500, 500, 500];
+              let accepted = false;
+              for (const ms of slices) {
+                await new Promise(r => setTimeout(r, ms));
+                if (isSuperseded()) return 'superseded';
+                if (sent()) { accepted = true; break; }
+              }
+              if (accepted) break;   // composer cleared or streaming started → send accepted
               clog('send-verify: still stranded (len=' + composerText().length + ') after wait ' + attempt + ' — retrying');
               const el = liveInput();   // the CURRENT composer, not the possibly-detached original
               try {
@@ -1663,7 +1819,7 @@ enum Broadcaster {
             // batch then waited ~90s for the safety net. If the first look finds a NEW answer turn
             // with text and nothing generating, it's already done — confirm over two quiet ticks
             // where the stop button is trustworthy, else start the text-settle clock at once.
-            let firstLook = true, fastDone = false, fastLen = -1, fastTicks = 0;
+            let sawFreshTurn = false, fastDone = false, fastLen = -1, fastTicks = 0;
             const freshTurn = () => {
               const sig = turnSignature();
               if (!sig || !turnsBefore || sig.len <= 0) return null;
@@ -1676,6 +1832,13 @@ enum Broadcaster {
             const start = Date.now();
             const maxWait = 15 * 60 * 1000;   // thinking models (Claude Extra) can run past 5 min
             const pollMs = 800;  // was 500 — halving the tick rate roughly halves poll overhead
+            // Immediate streaming check so the panel character starts singing right away instead
+            // of waiting for the first 800ms interval tick.
+            if (isStreaming()) {
+              wasStreaming = true;
+              window.__chorusStreamingActive = true;
+              postCompletion({ diagnostic: 'streaming-started' });
+            }
             const interval = setInterval(() => {
               if (isSuperseded()) {
                 clearInterval(interval);
@@ -1710,10 +1873,10 @@ enum Broadcaster {
                   postCompletion();
                 }
               } else {
-                if (firstLook) {
-                  firstLook = false;
+                if (!sawFreshTurn) {
                   const sig = freshTurn();
                   if (sig) {
+                    sawFreshTurn = true;
                     clog('answer already on the page at first look (len=' + sig.len + ')');
                     if (reliableStop) { fastDone = true; fastLen = sig.len; }
                     else { grewOnce = true; lastLen = activityLen(); }   // text-settle from here
@@ -1734,9 +1897,10 @@ enum Broadcaster {
                   }
                 }
                 // Stop button never matched STOP_SELECTORS (Kimi / Grok / 豆包 / 千问 / customs) —
-                // infer completion from the answer text going quiet. Only reachable while
-                // wasStreaming is false, so the reliable stop-button path above is untouched.
-                const len = activityLen();
+                // infer completion from the answer text going quiet. Only seed/measure once a fresh
+                // turn exists (or on column-based sites where turnsBefore is null) so a long Turn 1
+                // can never shadow a shorter Turn 2.
+                const len = (!turnsBefore || sawFreshTurn) ? activityLen() : -1;
                 if (len >= 0) {
                   if (lastLen < 0) {
                     lastLen = len;
@@ -2098,6 +2262,18 @@ enum Broadcaster {
         """
     }
 
+    /// Compact ~180-byte watchdog probe used when `window.__chorusLib` is already installed on
+    /// the page (avoids shipping and re-parsing 10 KB of JS every 2s per panel). Returns `null`
+    /// if the lib isn't installed yet so the caller can fall back to `watchdogProbeScript()`.
+    static let fastWatchdogProbeJS = """
+    window.__chorusLib ? JSON.stringify([
+      window.__chorusLib.isStreaming(false),
+      window.__chorusLib.activityLen(),
+      window.__chorusActiveBroadcastId || null,
+      !!(window.__chorusSending && !window.__chorusPoll)
+    ]) : null
+    """
+
     /// Watchdog probe: `[busy, answerLen, activeBroadcastId, preSendInProgress]` as JSON.
     /// Including `activeBroadcastId` and `preSendInProgress` ensures the native watchdog never
     /// mistakes an older turn finishing during a new broadcast's pre-send window for the new reply.
@@ -2166,6 +2342,18 @@ enum Broadcaster {
             }
             sels = ['.standard-markdown', 'div.font-claude-response', 'div.font-claude-message'];
           } else if (host.includes('gemini') || host.includes('google')) {
+            // Scope to the LAST <model-response> turn first so an earlier normal turn's
+            // <message-content> cannot mask a newer refusal turn, and strip <model-thoughts>
+            // so thinking-model (Carbon High) thoughts never bloat the extracted answer.
+            const resps = document.querySelectorAll('model-response');
+            const lastResp = resps[resps.length - 1];
+            if (lastResp) {
+              const body = lastResp.querySelector('message-content, .model-response-text, .markdown') || lastResp;
+              const clone = body.cloneNode(true);
+              clone.querySelectorAll('.sr-only, model-thoughts, [class*="thought" i]').forEach(n => n.remove());
+              const t = (clone.innerText || '').trim();
+              if (t) return dedupe(t);
+            }
             sels = ['message-content', '.model-response-text', 'model-response', '.markdown'];
           } else if (host.includes('kimi') || host.includes('moonshot')) {
             // Kimi renders reasoning + tool calls inline (.thinking-container / .toolcall-container)

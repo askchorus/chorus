@@ -18,6 +18,7 @@ final class AgentBridge {
     static let shared = AgentBridge()
 
     private var listener: NWListener?
+    private var listeningPort: UInt16?
     private var lastAskAt: Date?
 
     /// Minimum gap between agent questions. Deliberately slow: this is the guardrail that keeps
@@ -49,7 +50,16 @@ final class AgentBridge {
         return t
     }
 
-    func syncWithSetting() { isEnabled ? start() : stop() }
+    func syncWithSetting() {
+        if isEnabled {
+            if listener != nil && listeningPort != port {
+                stop()
+            }
+            start()
+        } else {
+            stop()
+        }
+    }
 
     func start() {
         guard listener == nil else { return }
@@ -63,10 +73,18 @@ final class AgentBridge {
         }
         l.newConnectionHandler = { [weak self] conn in
             conn.start(queue: .main)
-            MainActor.assumeIsolated { self?.receive(on: conn, buffer: Data()) }
+            MainActor.assumeIsolated {
+                let deadline = DispatchWorkItem {
+                    clog("[AgentBridge] closing stalled client connection after read timeout")
+                    conn.cancel()
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: deadline)
+                self?.receive(on: conn, buffer: Data(), readTimeout: deadline)
+            }
         }
         l.start(queue: .main)
         listener = l
+        listeningPort = listenPort
         clog("[AgentBridge] listening on 127.0.0.1:\(listenPort)")
     }
 
@@ -74,35 +92,48 @@ final class AgentBridge {
         guard listener != nil else { return }   // syncWithSetting fires on every defaults change
         listener?.cancel()
         listener = nil
+        listeningPort = nil
         clog("[AgentBridge] stopped")
     }
 
     // MARK: - Minimal HTTP
 
-    private func receive(on conn: NWConnection, buffer: Data) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, done, _ in
-            guard let self else { return }
+    private func receive(on conn: NWConnection, buffer: Data, readTimeout: DispatchWorkItem) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, done, error in
+            guard let self else { readTimeout.cancel(); return }
+            if error != nil {
+                readTimeout.cancel()
+                conn.cancel()
+                return
+            }
             var buf = buffer
             if let data { buf.append(data) }
             guard let headerEnd = Self.range(of: "\r\n\r\n", in: buf) else {
                 if buf.count > Self.maxHeaderBytes {
+                    readTimeout.cancel()
                     MainActor.assumeIsolated {
                         self.send(status: "431 Request Header Fields Too Large", json: ["error": "headers too large"], on: conn)
                     }
                     return
                 }
-                if done { conn.cancel() }
-                else { MainActor.assumeIsolated { self.receive(on: conn, buffer: buf) } }
+                if done {
+                    readTimeout.cancel()
+                    conn.cancel()
+                } else {
+                    MainActor.assumeIsolated { self.receive(on: conn, buffer: buf, readTimeout: readTimeout) }
+                }
                 return
             }
             let head = String(decoding: buf[..<headerEnd.lowerBound], as: UTF8.self)
             guard let contentLength = Self.contentLength(in: head) else {
+                readTimeout.cancel()
                 MainActor.assumeIsolated {
                     self.send(status: "400 Bad Request", json: ["error": "invalid Content-Length"], on: conn)
                 }
                 return
             }
             guard contentLength <= Self.maxBodyBytes else {
+                readTimeout.cancel()
                 MainActor.assumeIsolated {
                     self.send(status: "413 Payload Too Large", json: ["error": "request body exceeds limit"], on: conn)
                 }
@@ -111,12 +142,14 @@ final class AgentBridge {
             let body = buf[headerEnd.upperBound...]
             guard body.count >= contentLength else {
                 if done {
+                    readTimeout.cancel()
                     conn.cancel()
                     return
                 }
-                MainActor.assumeIsolated { self.receive(on: conn, buffer: buf) }
+                MainActor.assumeIsolated { self.receive(on: conn, buffer: buf, readTimeout: readTimeout) }
                 return
             }
+            readTimeout.cancel()
             MainActor.assumeIsolated {
                 self.handle(head: head, body: Data(body.prefix(contentLength)), conn: conn)
             }

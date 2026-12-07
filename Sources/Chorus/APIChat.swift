@@ -12,6 +12,13 @@ struct ChatMessage: Identifiable, Equatable {
     var error: String? = nil
 }
 
+/// Lightweight observable slice of `APIChatStore` that changes ONLY when a panel starts or
+/// stops streaming (twice per reply), so `ContentView` never re-renders on per-token deltas.
+@MainActor
+final class APIStreamingState: ObservableObject {
+    @Published fileprivate(set) var activeIds: Set<String> = []
+}
+
 /// Owns the conversation + streaming state for every configured API provider, and drives the
 /// OpenAI-compatible streaming requests. One shared instance, mirroring `WebViewStore` so both
 /// the main window and the quick-input broadcaster reach the same conversations.
@@ -19,10 +26,50 @@ struct ChatMessage: Identifiable, Equatable {
 final class APIChatStore: ObservableObject {
     static let shared = APIChatStore()
 
+    /// Observed by `ContentView` headers so token deltas never invalidate the main window.
+    let streamingState = APIStreamingState()
+
     /// providerId → its messages (oldest first). The last message is the streaming reply.
-    @Published private(set) var conversations: [String: [ChatMessage]] = [:]
+    /// Updated synchronously in memory; `objectWillChange` is coalesced to ~30fps during streaming.
+    private(set) var conversations: [String: [ChatMessage]] = [:]
     /// providerIds whose reply is currently streaming — drives the per-panel "thinking" dot.
-    @Published private(set) var streaming: Set<String> = []
+    private(set) var streaming: Set<String> = []
+
+    private var publishWork: DispatchWorkItem?
+    private var lastPublishAt: TimeInterval = 0
+    private let publishMinInterval: TimeInterval = 0.032
+
+    private func syncStreamingState() {
+        if streamingState.activeIds != streaming {
+            streamingState.activeIds = streaming
+        }
+    }
+
+    private func publishImmediately() {
+        publishWork?.cancel()
+        publishWork = nil
+        lastPublishAt = ProcessInfo.processInfo.systemUptime
+        objectWillChange.send()
+    }
+
+    private func scheduleTokenPublish() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastPublishAt
+        if elapsed >= publishMinInterval {
+            publishImmediately()
+            return
+        }
+        guard publishWork == nil else { return }
+        let delay = publishMinInterval - elapsed
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.publishWork = nil
+            self.lastPublishAt = ProcessInfo.processInfo.systemUptime
+            self.objectWillChange.send()
+        }
+        publishWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
 
     private var tasks: [String: Task<Void, Never>] = [:]
     /// Only this reply may update a provider or finish its current request. Cancelling a Task
@@ -55,6 +102,13 @@ final class APIChatStore: ObservableObject {
     func messages(for id: String) -> [ChatMessage] { conversations[id] ?? [] }
     func isStreaming(_ id: String) -> Bool { streaming.contains(id) }
 
+    func seedForTesting(_ id: String, messages: [ChatMessage], isStreaming: Bool = false) {
+        conversations[id] = messages
+        if isStreaming { streaming.insert(id) } else { streaming.remove(id) }
+        syncStreamingState()
+        publishImmediately()
+    }
+
     /// Append the user's prompt (optionally with an image, for vision models) and stream the
     /// assistant's reply. Full conversation history is sent each time so the model keeps context.
     func send(to provider: APIProvider, prompt: String, imagesBase64: [String] = [],
@@ -80,12 +134,25 @@ final class APIChatStore: ObservableObject {
         msgs.append(ChatMessage(role: .user, text: p, imagesBase64: imagesBase64))
         let reply = ChatMessage(role: .assistant, text: "", isStreaming: true)
         msgs.append(reply)
+        // Keep in-memory history bounded and drop raw multi-MB PNG base64 from turns older
+        // than the LLM context window so long vision sessions never bloat RAM.
+        if msgs.count > Self.maxStoredMessages {
+            msgs.removeFirst(msgs.count - Self.maxStoredMessages)
+        }
+        if msgs.count > maxContextMessages {
+            let cutoff = msgs.count - maxContextMessages
+            for i in 0..<cutoff where !msgs[i].imagesBase64.isEmpty {
+                msgs[i].imagesBase64 = []
+            }
+        }
         activeReplies[provider.id] = reply.id
         if let broadcastId {
             replyRounds[reply.id] = broadcastId
         }
         conversations[provider.id] = msgs
         streaming.insert(provider.id)
+        syncStreamingState()
+        publishImmediately()
         WebViewStore.shared.setAPIStreaming(provider.id, true)   // so the all-done net waits on us
         persist()   // keep the user turn even if the app quits before the reply lands
 
@@ -125,6 +192,8 @@ final class APIChatStore: ObservableObject {
         }
         conversations[providerId] = []
         streaming.remove(providerId)
+        syncStreamingState()
+        publishImmediately()
         WebViewStore.shared.discardAPIConversation(id: providerId)
         persist()
     }
@@ -137,6 +206,7 @@ final class APIChatStore: ObservableObject {
               let idx = msgs.firstIndex(where: { $0.id == messageId }) else { return }
         msgs[idx].text += delta
         conversations[providerId] = msgs
+        scheduleTokenPublish()
     }
 
     /// Mark the reply finished (success, stop, or error). `messageId == nil` → stop button: just
@@ -147,13 +217,16 @@ final class APIChatStore: ObservableObject {
         activeReplies[providerId] = nil
         let roundId = replyRounds.removeValue(forKey: active)
         streaming.remove(providerId)
+        syncStreamingState()
         tasks[providerId] = nil
         WebViewStore.shared.handleAPICompletion(id: providerId, broadcastId: roundId, isManual: roundId == nil)   // tell the all-done batch we're done
-        guard var msgs = conversations[providerId] else { return }
-        guard let i = msgs.firstIndex(where: { $0.id == active }) else { return }
-        msgs[i].isStreaming = false
-        if let error { msgs[i].error = error }
-        conversations[providerId] = msgs
+        if var msgs = conversations[providerId],
+           let i = msgs.firstIndex(where: { $0.id == active }) {
+            msgs[i].isStreaming = false
+            if let error { msgs[i].error = error }
+            conversations[providerId] = msgs
+        }
+        publishImmediately()
         persist()   // reply finished → save
     }
 
@@ -201,6 +274,15 @@ final class APIChatStore: ObservableObject {
 /// OpenRouter, SiliconFlow, and local Ollama / LM Studio — they all speak the same
 /// `/chat/completions` SSE protocol.
 enum APIClient {
+    /// Dedicated streaming session with a 90s per-chunk idle timeout (resets on every SSE packet)
+    /// and 20-minute resource ceiling so half-open proxy sockets fail cleanly instead of hanging.
+    private static let streamingSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 90
+        cfg.timeoutIntervalForResource = 1200
+        cfg.waitsForConnectivity = false
+        return URLSession(configuration: cfg)
+    }()
     /// POST a streaming chat-completions request; `onDelta` is called (off the main actor) for
     /// each content token, `onReasoning` for each token of a reasoning model's thinking (the
     /// `reasoning_content` DeepSeek and others stream before the answer). `forComparison` picks
@@ -246,7 +328,7 @@ enum APIClient {
         body.merge(provider.reasoningFields(forComparison: forComparison)) { _, new in new }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let (bytes, response) = try await streamingSession.bytes(for: req)
         guard let http = response as? HTTPURLResponse else { throw Err.message("No response") }
         guard http.statusCode == 200 else {
             // Drain the (non-SSE) error body so we can show a useful message.

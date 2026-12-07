@@ -29,8 +29,10 @@ struct DirectedChip: View {
         .padding(.leading, 9)
         .padding(.trailing, 5)
         .padding(.vertical, 4)
-        .background(Capsule().fill(ChorusTheme.brandOrange.opacity(0.12)))
-        .overlay(Capsule().strokeBorder(ChorusTheme.brandOrange.opacity(0.28)))
+        .background(
+            CapsuleBox(fill: ChorusTheme.brandOrange.opacity(0.12),
+                       stroke: ChorusTheme.brandOrange.opacity(0.28))
+        )
         .fixedSize()
     }
 }
@@ -47,7 +49,7 @@ struct MentionPicker: View {
         VStack(spacing: 2) {
             if options.isEmpty {
                 Text(L("mention.noMatch"))
-                    .font(.chorus(13))
+                    .font(.chorus(13, .medium))
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)

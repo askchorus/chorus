@@ -96,8 +96,7 @@ final class InkSnapshotTests: XCTestCase {
                 }
                 .foregroundColor(ChorusTheme.brandOrange)
                 .padding(.horizontal, 10).frame(height: 26)
-                .background(Capsule().fill(ChorusTheme.brandOrange.opacity(0.12)))
-                .overlay(Capsule().strokeBorder(ChorusTheme.brandOrange.opacity(0.32)))
+                .inkChip(orange: true)
                 // Type: the rounded cascade next to the system face.
                 VStack(alignment: .leading, spacing: 4) {
                     Text("圆体：汇总各家回答 · 新对话 · 加载失败 Compare 12").font(.chorus(15, .semibold))

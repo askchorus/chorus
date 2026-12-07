@@ -28,9 +28,14 @@ struct Breadcrumbs {
         if items.count > capacity { items.removeFirst(items.count - capacity) }
     }
 
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
     func recent(within seconds: TimeInterval, now: Date = Date()) -> [String] {
-        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"
-        return items.filter { now.timeIntervalSince($0.at) <= seconds }.map { "\(f.string(from: $0.at)) \($0.what)" }
+        return items.filter { now.timeIntervalSince($0.at) <= seconds }.map { "\(Self.timeFormatter.string(from: $0.at)) \($0.what)" }
     }
 }
 

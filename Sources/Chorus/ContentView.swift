@@ -37,11 +37,42 @@ final class WebViewStore: ObservableObject {
     /// Favicons per provider key, fetched from each panel's real site — gives every panel
     /// (built-in AND custom) a real logo with zero bundled assets.
     @Published private(set) var favicons: [String: NSImage] = [:]
+    private var faviconHosts: [String: String] = [:]
 
-    /// Grab the page's favicon for the panel and cache it. Reads the best <link rel=icon>
-    /// (or falls back to /favicon.ico), downloads it, and publishes for the header avatar.
+    /// Cached session URL map to avoid decoding/encoding UserDefaults JSON on every KVO tick.
+    private var cachedSessionURLs: [String: String]?
+
+    /// Visible panels queued for progressive post-Frame-0 creation so cold launch paints
+    /// immediately without a synchronous multi-process WKWebView stampede.
+    private var pendingMounts: [(key: String, url: URL)] = []
+    private var mountDrainScheduled = false
+
+    private func insertStreaming(_ key: String) {
+        if !streamingKeys.contains(key) { streamingKeys.insert(key) }
+    }
+    private func removeStreaming(_ key: String) {
+        if streamingKeys.contains(key) { streamingKeys.remove(key) }
+    }
+    private func setLoading(_ key: String, _ loading: Bool) {
+        if loading {
+            if !loadingKeys.contains(key) { loadingKeys.insert(key) }
+        } else if loadingKeys.contains(key) {
+            loadingKeys.remove(key)
+        }
+    }
+    private func markAnswered(_ key: String) {
+        if !answeredLastBroadcast.contains(key) { answeredLastBroadcast.insert(key) }
+    }
+    private func unmarkAnswered(_ key: String) {
+        if answeredLastBroadcast.contains(key) { answeredLastBroadcast.remove(key) }
+    }
+
+    /// Grab the page's favicon for the panel and cache it. Skips redundant JS/network work when
+    /// we already have a cached favicon for this key on the same host.
     func fetchFavicon(for webView: WKWebView) {
         guard let key = cache.first(where: { $0.value === webView })?.key else { return }
+        let host = webView.url?.host ?? ""
+        if favicons[key] != nil, !host.isEmpty, faviconHosts[key] == host { return }
         let js = """
         (() => {
           const links = [...document.querySelectorAll('link[rel~="icon"],link[rel="apple-touch-icon"],link[rel="shortcut icon"]')];
@@ -53,9 +84,15 @@ final class WebViewStore: ObservableObject {
         webView.evaluateJavaScript(js) { [weak self] result, _ in
             guard let urlStr = result as? String, let url = URL(string: urlStr) else { return }
             Task { [weak self] in
-                guard let (data, _) = try? await URLSession.shared.data(from: url),
+                var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+                req.httpMethod = "GET"
+                guard let (data, _) = try? await URLSession.shared.data(for: req),
                       let img = NSImage(data: data), img.size.width > 0 else { return }
-                await MainActor.run { self?.favicons[key] = img }
+                await MainActor.run {
+                    guard let self else { return }
+                    self.favicons[key] = img
+                    if !host.isEmpty { self.faviconHosts[key] = host }
+                }
             }
         }
     }
@@ -70,6 +107,38 @@ final class WebViewStore: ObservableObject {
     /// Last time we auto-recovered a panel from a dead conversation — guards against an
     /// infinite reload loop if the fresh page ever also matches the trigger text.
     private var recoveredAt: [String: Date] = [:]
+
+    /// Maximum automatic fresh-chat retries per broadcast when Gemini returns a canned
+    /// outer-filter refusal (e.g. I'm just a language model, so I can't help with that).
+    static let maxGeminiRefusalRetries = 2
+
+    struct PanelBroadcastPayload {
+        let sendSeq: Int
+        let roundId: String
+        let text: String
+        let pngDatas: [Data]
+        let imagesBase64: [String]
+        var retryCount: Int
+    }
+
+    /// Panels currently performing a top-level `newChat` / `reload` navigation where immediate
+    /// JS injection would hit the dying pre-navigation DOM instead of the fresh page.
+    private(set) var navigatingPanels: Set<String> = []
+    /// Monotonic navigation token per panel so a 12s safety timer never flushes a newer load early.
+    private var panelNavSeq: [String: Int] = [:]
+    /// Broadcast payload waiting for `didFinish` on a navigating panel.
+    private var queuedSendsAfterNav: [String: PanelBroadcastPayload] = [:]
+    /// Last dispatched broadcast payload per panel for the active turn (enables same-round
+    /// clean-chat auto-retry on Gemini canned refusals).
+    private var activePanelPayloads: [String: PanelBroadcastPayload] = [:]
+    /// Deduplicates concurrent completion signals (`window.__chorusPoll` vs `watchdogTick`) for
+    /// the same `(sendSeq, retryCount)` attempt while `extractAnswer` inspects the DOM.
+    private var verifyingAttemptToken: [String: String] = [:]
+    /// Panels whose latest conversation ended in a canned refusal — automatically reset to a
+    /// fresh chat before the next broadcast so one refusal never poisons subsequent questions.
+    private(set) var poisonedPanels: Set<String> = []
+    /// Test hook allowing offline `WKWebView` tests to drive `newChat` / retry navigations.
+    var testFreshNavigationHandler: ((String, WKWebView) -> Bool)?
 
     private struct PendingBatch {
         var pendingKeys: Set<String>
@@ -89,16 +158,74 @@ final class WebViewStore: ObservableObject {
         CompletionScriptHandler.shared.onStreamingState = { [weak self] webView, host, streaming in
             guard let self, let key = self.panelKey(for: webView, fallbackHost: host) else { return }
             if streaming {
-                self.streamingKeys.insert(key)
+                self.insertStreaming(key)
             } else {
-                self.streamingKeys.remove(key)
+                self.removeStreaming(key)
             }
         }
         CompletionScriptHandler.shared.onSendFailed = { [weak self] webView, host, broadcastId in
             guard let self, let key = self.panelKey(for: webView, fallbackHost: host) else { return }
-            self.streamingKeys.remove(key)
+            self.removeStreaming(key)
             self.withdrawFromPendingBatches(keys: [key], broadcastId: broadcastId)
         }
+    }
+
+    /// Returns an already-created WKWebView for `key`, or nil if it is still queued for
+    /// progressive post-Frame-0 mounting.
+    func cachedWebView(for key: String) -> WKWebView? {
+        cache[key]
+    }
+
+    /// Queue uncached visible panels for progressive post-Frame-0 creation: panel 0 mounts on the
+    /// next runloop tick (after WebKit prewarm), and remaining panels stagger by 60ms so Frame 0
+    /// opens instantaneously and the main thread never stalls.
+    func scheduleVisibleMounts(_ providers: [Provider]) {
+        let needed = providers.filter { cache[$0.key] == nil }.map { (key: $0.key, url: $0.url) }
+        pendingMounts = needed
+        guard !needed.isEmpty, !mountDrainScheduled else { return }
+        mountDrainScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            WebViewFactory.prewarm()
+            self.drainNextPendingMount()
+        }
+    }
+
+    private func drainNextPendingMount() {
+        while !pendingMounts.isEmpty {
+            let next = pendingMounts.removeFirst()
+            if cache[next.key] != nil { continue }
+            _ = getOrCreate(key: next.key, url: next.url)
+            objectWillChange.send()
+            if !pendingMounts.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    self?.drainNextPendingMount()
+                }
+                return
+            }
+        }
+        mountDrainScheduled = false
+    }
+
+    /// Synchronously create any queued progressive mounts (e.g. if a broadcast, reload, or agent
+    /// request arrives in the first ~150ms of launch before the staggered mount finishes).
+    /// Pure no-op when `pendingMounts` is empty (preserving headless unit-test behavior).
+    func materializePendingMounts(matching keys: Set<String>? = nil) {
+        guard !pendingMounts.isEmpty else { return }
+        var createdAny = false
+        var remaining: [(key: String, url: URL)] = []
+        for entry in pendingMounts {
+            if let keys, !keys.contains(entry.key) {
+                remaining.append(entry)
+                continue
+            }
+            if cache[entry.key] == nil {
+                _ = getOrCreate(key: entry.key, url: entry.url)
+                createdAny = true
+            }
+        }
+        pendingMounts = remaining
+        if createdAny { objectWillChange.send() }
     }
 
     /// Returns an existing WKWebView for `key`, or creates one and caches it.
@@ -109,6 +236,7 @@ final class WebViewStore: ObservableObject {
         if let existing = cache[key] {
             return existing
         }
+        pendingMounts.removeAll { $0.key == key }
         let restore = UserDefaults.standard.object(forKey: "restoreSession") as? Bool ?? true
         let initialURL = restore ? (savedSessionURL(for: key) ?? url) : url
         let webView = WebViewFactory.make(url: initialURL, focus: FocusMode.isOn(forPanel: key))
@@ -119,13 +247,12 @@ final class WebViewStore: ObservableObject {
         // Claude, ChatGPT) were never captured — the saved session stayed on the initial page
         // and "reopen last chat" landed on a new chat. KVO on `.url` sees pushState too.
         urlObservers[key] = webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
-            self?.recordSessionURL(for: wv)
+            self?.recordSessionURL(for: wv, explicitKey: key)
         }
         // Drive the reload spinner. `.isLoading` KVO fires on the main thread, so mutating the
         // @Published set here is safe.
         loadingObservers[key] = webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] wv, _ in
-            guard let self else { return }
-            if wv.isLoading { self.loadingKeys.insert(key) } else { self.loadingKeys.remove(key) }
+            self?.setLoading(key, wv.isLoading)
         }
         return webView
     }
@@ -133,12 +260,20 @@ final class WebViewStore: ObservableObject {
     // MARK: Session restore — remember & reopen each panel's last conversation
 
     private func sessionURLMap() -> [String: String] {
-        guard let s = UserDefaults.standard.string(forKey: "sessionURLs"),
-              let data = s.data(using: .utf8),
-              let map = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        if let cachedSessionURLs { return cachedSessionURLs }
+        let map: [String: String]
+        if let s = UserDefaults.standard.string(forKey: "sessionURLs"),
+           let data = s.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            map = decoded
+        } else {
+            map = [:]
+        }
+        cachedSessionURLs = map
         return map
     }
     private func saveSessionMap(_ map: [String: String]) {
+        cachedSessionURLs = map
         guard let data = try? JSONEncoder().encode(map),
               let s = String(data: data, encoding: .utf8) else { return }
         UserDefaults.standard.set(s, forKey: "sessionURLs")
@@ -150,8 +285,8 @@ final class WebViewStore: ObservableObject {
 
     /// Persist a panel's current conversation URL. Skips auth/login/blank pages so we never
     /// "restore" to a sign-in screen.
-    func recordSessionURL(for webView: WKWebView) {
-        guard let key = cache.first(where: { $0.value === webView })?.key,
+    func recordSessionURL(for webView: WKWebView, explicitKey: String? = nil) {
+        guard let key = explicitKey ?? cache.first(where: { $0.value === webView })?.key,
               let url = webView.url else { return }
         if url.scheme == "about" { return }
         let host = url.host?.lowercased() ?? ""
@@ -161,18 +296,25 @@ final class WebViewStore: ObservableObject {
             return
         }
         var map = sessionURLMap()
-        map[key] = url.absoluteString
+        let next = url.absoluteString
+        if map[key] == next { return }
+        map[key] = next
         saveSessionMap(map)
     }
 
     /// Save every live panel's current URL — call on quit as a backstop.
     func saveAllSessionURLs() {
-        for (_, webView) in cache { recordSessionURL(for: webView) }
+        for (key, webView) in cache { recordSessionURL(for: webView, explicitKey: key) }
     }
 
     /// Reloads the WKWebView for a given provider key (preserves cookies / login).
     func reload(key: String) {
-        cache[key]?.reload()
+        materializePendingMounts(matching: [key])
+        guard let wv = cache[key] else { return }
+        queuedSendsAfterNav.removeValue(forKey: key)
+        beginPanelNavigation(key: key) {
+            wv.reload()
+        }
     }
 
     /// EXPERIMENT — extract a web panel's latest answer text (DOM scrape). Empty string if the
@@ -188,8 +330,9 @@ final class WebViewStore: ObservableObject {
     /// or thinking right now. Async; `completion` runs on the main actor. Ground truth (queries
     /// the live DOM), used by the completion safety net so it won't declare "done" mid-thought.
     func anyBusy(_ keys: Set<String>, completion: @escaping (Bool) -> Void) {
-        // A still-streaming API panel counts as busy (no webview to query for it).
+        // A still-streaming API panel or a panel reloading into a fresh chat counts as busy.
         if !keys.isDisjoint(with: apiStreamingIds) { completion(true); return }
+        if !keys.isDisjoint(with: navigatingPanels) { completion(true); return }
         let webviews = keys.compactMap { cache[$0] }
         guard !webviews.isEmpty else { completion(false); return }
         let group = DispatchGroup()
@@ -245,29 +388,121 @@ final class WebViewStore: ObservableObject {
         return ProviderRegistry.all().first(where: { $0.key == key })?.url
     }
 
+    private func beginPanelNavigation(key: String, load: () -> Void) {
+        let navSeq = (panelNavSeq[key] ?? 0) + 1
+        panelNavSeq[key] = navSeq
+        navigatingPanels.insert(key)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, self.panelNavSeq[key] == navSeq, self.navigatingPanels.contains(key) else { return }
+            self.navigatingPanels.remove(key)
+            self.flushQueuedSendIfReady(for: key)
+        }
+        load()
+    }
+
+    @discardableResult
+    private func loadFreshChatPage(key: String, into webView: WKWebView) -> Bool {
+        var map = sessionURLMap()
+        if map.removeValue(forKey: key) != nil {
+            saveSessionMap(map)
+        }
+        if let handler = testFreshNavigationHandler, handler(key, webView) {
+            return true
+        }
+        guard let url = freshURL(forKey: key) else { return false }
+        webView.load(URLRequest(url: url))
+        return true
+    }
+
     /// Navigate a panel to its "new conversation" page (login/cookies preserved).
     func newChat(key: String) {
-        guard let webView = cache[key], let url = freshURL(forKey: key) else { return }
+        materializePendingMounts(matching: [key])
+        guard let webView = cache[key] else { return }
         panelSendSeq[key] = (panelSendSeq[key] ?? 0) + 1
-        streamingKeys.remove(key)
+        queuedSendsAfterNav.removeValue(forKey: key)
+        activePanelPayloads.removeValue(forKey: key)
+        verifyingAttemptToken.removeValue(forKey: key)
+        poisonedPanels.remove(key)
+        removeStreaming(key)
         watchdogWasBusy.removeValue(forKey: key)
         watchdogIdleTicks.removeValue(forKey: key)
         watchdogLastLen.removeValue(forKey: key)
         // Its answer leaves the screen: no trophy for it, and "summarize" mustn't count it.
-        answeredLastBroadcast.remove(key)
+        unmarkAnswered(key)
         withdrawFromPendingBatches(keys: [key])
         newChatStartedAt[key] = Date()
-        clog("[NewChat] \(key) — loading \(url.absoluteString)")
-        webView.load(URLRequest(url: url))
+        clog("[NewChat] \(key) — loading \(freshURL(forKey: key)?.absoluteString ?? "fresh")")
+        beginPanelNavigation(key: key) {
+            _ = self.loadFreshChatPage(key: key, into: webView)
+        }
     }
 
-    /// TEMP DIAG: when each new-chat navigation actually finished, to find out whether the
-    /// "sometimes instant, sometimes ages" the user sees is the full page load or something else.
+    /// TEMP DIAG: when each new-chat navigation actually finished, and flush any broadcast that
+    /// was queued while this panel was mid-navigation (fixes `newChat` → instant send race).
     var newChatStartedAt: [String: Date] = [:]
     func noteNavigationFinished(_ webView: WKWebView) {
-        guard let key = cache.first(where: { $0.value === webView })?.key,
-              let started = newChatStartedAt.removeValue(forKey: key) else { return }
-        clog("[NewChat] \(key) — finished in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+        guard let key = cache.first(where: { $0.value === webView })?.key else { return }
+        if let started = newChatStartedAt.removeValue(forKey: key) {
+            clog("[NewChat] \(key) — finished in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+        }
+        navigatingPanels.remove(key)
+        flushQueuedSendIfReady(for: key)
+    }
+
+    private func flushQueuedSendIfReady(for key: String) {
+        guard !navigatingPanels.contains(key),
+              let queued = queuedSendsAfterNav.removeValue(forKey: key) else { return }
+        guard (panelSendSeq[key] ?? 0) == queued.sendSeq,
+              let webView = cache[key] else { return }
+        clog("[Broadcast] \(key) navigation finished — dispatching queued send (retry=\(queued.retryCount))")
+        dispatchPanelSend(key: key, into: webView, payload: queued)
+    }
+
+    private func isGeminiPanel(key: String, webView: WKWebView?) -> Bool {
+        if key == "gemini" { return true }
+        let host = (webView?.url?.host ?? providerHost(for: key) ?? "").lowercased()
+        return host.contains("gemini.google.com")
+    }
+
+    /// Retry a broadcast in a fresh top-level chat WITHOUT changing `panelSendSeq` or withdrawing
+    /// from `pendingBatches`, so completion notifications, `SleepGuard`, and `AgentBridge` wait
+    /// seamlessly for the recovered answer.
+    private func retryPanelInFreshChat(key: String, webView: WKWebView, payload: PanelBroadcastPayload) {
+        insertStreaming(key)
+        watchdogWasBusy[key] = false
+        watchdogIdleTicks[key] = 0
+        watchdogLastLen.removeValue(forKey: key)
+        for (batchID, var batch) in pendingBatches where batch.pendingKeys.contains(key) {
+            batch.lastActivityAt = Date()
+            pendingBatches[batchID] = batch
+        }
+        queuedSendsAfterNav[key] = payload
+        beginPanelNavigation(key: key) {
+            _ = self.loadFreshChatPage(key: key, into: webView)
+        }
+    }
+
+    private func dispatchPanelSend(key: String, into webView: WKWebView, payload: PanelBroadcastPayload) {
+        // Gemini blocks synthetic JS image attachment: it renders no static <input type=file>
+        // and ignores synthetic paste/drop (isTrusted=false). Instead we intercept its
+        // file-open panel: arm runOpenPanel with the temp image file(s), then drive Gemini's
+        // "Upload files" menu so WebKit calls the panel — which we answer silently with all N.
+        if key == "gemini", !payload.pngDatas.isEmpty {
+            let jsGeminiSend = Broadcaster.injectionScript(
+                text: payload.text, imagesBase64: [], waitForGeminiUpload: true, broadcastId: payload.roundId
+            )
+            webView.evaluateJavaScript(Broadcaster.armBroadcastRoundScript(broadcastId: payload.roundId), completionHandler: nil)
+            geminiUploadViaPanel(into: webView, key: key, sendSeq: payload.sendSeq, pngDatas: payload.pngDatas, thenRun: jsGeminiSend)
+            return
+        }
+        let jsWithImages = Broadcaster.injectionScript(
+            text: payload.text, imagesBase64: payload.imagesBase64, broadcastId: payload.roundId
+        )
+        webView.evaluateJavaScript(jsWithImages) { _, error in
+            if let error = error {
+                print("[\(key)] error: \(error.localizedDescription)")
+            }
+        }
     }
 
     /// After a restored session loads, some deep links point at a conversation that no longer
@@ -276,12 +511,29 @@ final class WebViewStore: ObservableObject {
     /// clearing the dead saved URL so it doesn't recur next launch.
     func recoverIfDeadConversation(_ webView: WKWebView) {
         guard let key = cache.first(where: { $0.value === webView })?.key else { return }
+        // Root / fresh-chat URLs cannot be dead restored deep links; skip the JS round-trip.
+        let path = webView.url?.path ?? ""
+        if path.isEmpty || path == "/" || path == "/new" || path == "/app" { return }
         // Don't recover again within 15s — prevents an infinite reload loop if the fresh page
         // itself ever contains the trigger text.
         if let last = recoveredAt[key], Date().timeIntervalSince(last) < 15 { return }
+        // Layout-free visible-text TreeWalker: skips <script>/<style>/hidden nodes so Next.js
+        // RSC script payloads neither false-positive nor inflate the 16k bailout, while avoiding
+        // `document.body.innerText`'s synchronous full-page layout (up to 2.7s on long chats).
         let js = """
         (() => {
-          const t = ((document.body && document.body.innerText) || '').slice(0, 4000).toLowerCase();
+          if (!document.body) return 'ok';
+          const tw = document.createTreeWalker(document.body, 4);
+          let acc = '', n;
+          while ((n = tw.nextNode())) {
+            const p = n.parentElement;
+            if (!p || p.hidden || p.closest('script, style, noscript, template, svg, [hidden], [aria-hidden="true"]')) continue;
+            const v = n.nodeValue;
+            if (!v) continue;
+            acc += v + ' ';
+            if (acc.length > 16000) return 'ok';
+          }
+          const t = acc.slice(0, 6000).toLowerCase();
           return (t.includes('conversation not found') || t.includes('chat not found')
                   || t.includes('对话未找到') || t.includes('未找到对话')) ? 'dead' : 'ok';
         })();
@@ -304,21 +556,20 @@ final class WebViewStore: ObservableObject {
     /// answers keep counting for summarize/vote exactly as they stood.
     func broadcast(text: String, images: [NSImage] = [], source: BroadcastSource = .mainWindow,
                    targets: Set<String>? = nil, apiStore: APIChatStore? = nil) {
+        materializePendingMounts(matching: targets)
         MemoryHeartbeat.shared.note("broadcast chars=\(text.count) images=\(images.count) source=\(source) targets=\(targets.map { String($0.count) } ?? "all")")
         if targets != nil {
             if currentBroadcastId.isEmpty { currentBroadcastId = UUID().uuidString }
         } else {
             lastBroadcast = text          // remembered so "summarize" can include the question
-            answeredLastBroadcast = []    // new question → prior answers no longer count
+            if !answeredLastBroadcast.isEmpty { answeredLastBroadcast = [] }    // new question → prior answers no longer count
             currentBroadcastId = UUID().uuidString
             VoteStore.shared.newRound()   // commit the previous round's pick, reset the star state
         }
         var imagesBase64: [String] = []
         var pngDatas: [Data] = []
         for image in images {
-            guard let tiff = image.tiffRepresentation,
-                  let bitmap = NSBitmapImageRep(data: tiff),
-                  let png = bitmap.representation(using: .png, properties: [:]) else { continue }
+            guard let png = image.chorusPNGData() else { continue }
             pngDatas.append(png)
             imagesBase64.append(png.base64EncodedString())
         }
@@ -396,30 +647,30 @@ final class WebViewStore: ObservableObject {
         }
 
         let roundId = currentBroadcastId
-        let jsWithImages = Broadcaster.injectionScript(text: text, imagesBase64: imagesBase64, broadcastId: roundId)
-        // Gemini send script: attaches no image itself, but waits for the panel-uploaded
-        // image(s) to finish appearing before typing + sending.
-        let jsGeminiSend = Broadcaster.injectionScript(text: text, imagesBase64: [], waitForGeminiUpload: !pngDatas.isEmpty, broadcastId: roundId)
         for (key, webView) in cache {
             // Don't broadcast to hidden panels — hiding a panel excludes it from sends.
             if hiddenKeys.contains(key) { continue }
             if let targets, !targets.contains(key) { continue }
             let sendSeq = panelSendSeq[key] ?? 0
+            let payload = PanelBroadcastPayload(
+                sendSeq: sendSeq, roundId: roundId, text: text,
+                pngDatas: pngDatas, imagesBase64: imagesBase64, retryCount: 0
+            )
+            activePanelPayloads[key] = payload
+            verifyingAttemptToken.removeValue(forKey: key)
+            queuedSendsAfterNav.removeValue(forKey: key)
 
-            // Gemini blocks synthetic JS image attachment: it renders no static <input type=file>
-            // and ignores synthetic paste/drop (isTrusted=false). Instead we intercept its
-            // file-open panel: arm runOpenPanel with the temp image file(s), then drive Gemini's
-            // "Upload files" menu so WebKit calls the panel — which we answer silently with all N.
-            if key == "gemini", !pngDatas.isEmpty {
-                webView.evaluateJavaScript(Broadcaster.armBroadcastRoundScript(broadcastId: roundId), completionHandler: nil)
-                geminiUploadViaPanel(into: webView, key: key, sendSeq: sendSeq, pngDatas: pngDatas, thenRun: jsGeminiSend)
+            if poisonedPanels.remove(key) != nil {
+                clog("[Broadcast] \(key) previous conversation was poisoned by a refusal — resetting to a fresh chat first")
+                retryPanelInFreshChat(key: key, webView: webView, payload: payload)
                 continue
             }
-            webView.evaluateJavaScript(jsWithImages) { result, error in
-                if let error = error {
-                    print("[\(key)] error: \(error.localizedDescription)")
-                }
+            if navigatingPanels.contains(key) {
+                queuedSendsAfterNav[key] = payload
+                clog("[Broadcast] \(key) is mid-navigation — queued send for didFinish")
+                continue
             }
+            dispatchPanelSend(key: key, into: webView, payload: payload)
         }
 
         // Fan out to the native API model panels too (with the image, for vision models). Hidden
@@ -720,8 +971,73 @@ final class WebViewStore: ObservableObject {
             clog("no provider key matched webview/host \(host)")
             return
         }
-        streamingKeys.remove(key)  // clear the "thinking" dot
-        guard !isManual else { return }
+        if isManual {
+            removeStreaming(key)  // clear the "thinking" dot
+            if isGeminiPanel(key: key, webView: webView),
+               let wv = webView ?? cache[key], wv.url != nil {
+                wv.evaluateJavaScript(Broadcaster.extractAnswerScript()) { [weak self] result, _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        let answer = (result as? String) ?? ""
+                        if GeminiRefusalDetector.isCannedRefusal(answer) {
+                            self.poisonedPanels.insert(key)
+                            chorusLog.notice("[Chorus.Gemini] manual turn hit canned refusal on \(key, privacy: .public) — next broadcast will open a fresh chat")
+                        } else if !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            self.poisonedPanels.remove(key)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        completeBroadcastTurn(key: key, webView: webView, broadcastId: broadcastId)
+    }
+
+    /// Unified broadcast completion path (shared by JS completion messages and native watchdog).
+    /// On live Gemini panels, inspects the extracted reply first: if it matches Gemini's short
+    /// canned refusal template, automatically retries in a fresh chat up to `maxGeminiRefusalRetries`
+    /// times within the same round before declaring completion.
+    private func completeBroadcastTurn(key: String, webView: WKWebView?, broadcastId: String?) {
+        let resolvedWV = webView ?? cache[key]
+        if isGeminiPanel(key: key, webView: resolvedWV),
+           let wv = resolvedWV, wv.url != nil,
+           let payload = activePanelPayloads[key],
+           (panelSendSeq[key] ?? 0) == payload.sendSeq,
+           (broadcastId == nil || broadcastId == payload.roundId) {
+            let attemptToken = "\(payload.sendSeq):\(payload.retryCount)"
+            if verifyingAttemptToken[key] == attemptToken { return }
+            verifyingAttemptToken[key] = attemptToken
+            wv.evaluateJavaScript(Broadcaster.extractAnswerScript()) { [weak self] result, _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          (self.panelSendSeq[key] ?? 0) == payload.sendSeq,
+                          self.verifyingAttemptToken[key] == attemptToken else { return }
+                    self.verifyingAttemptToken.removeValue(forKey: key)
+                    let answer = (result as? String) ?? ""
+                    if GeminiRefusalDetector.isCannedRefusal(answer) {
+                        if payload.retryCount < Self.maxGeminiRefusalRetries {
+                            var next = payload
+                            next.retryCount += 1
+                            self.activePanelPayloads[key] = next
+                            chorusLog.notice("[Chorus.Gemini] canned refusal detected on \(key, privacy: .public) — auto-retrying in fresh chat (\(next.retryCount)/\(Self.maxGeminiRefusalRetries))")
+                            self.retryPanelInFreshChat(key: key, webView: wv, payload: next)
+                            return
+                        }
+                        self.poisonedPanels.insert(key)
+                        chorusLog.notice("[Chorus.Gemini] canned refusal persisted after \(Self.maxGeminiRefusalRetries) retries on \(key, privacy: .public) — marking poisoned for next broadcast")
+                    } else if !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.poisonedPanels.remove(key)
+                    }
+                    self.activePanelPayloads.removeValue(forKey: key)
+                    self.removeStreaming(key)
+                    let belongsToCurrentRound = (broadcastId == nil || broadcastId == self.currentBroadcastId)
+                    self.notePanelCompletion(key: key, markCurrentRound: belongsToCurrentRound, broadcastId: broadcastId)
+                }
+            }
+            return
+        }
+        activePanelPayloads.removeValue(forKey: key)
+        removeStreaming(key)
         let belongsToCurrentRound = (broadcastId == nil || broadcastId == currentBroadcastId)
         notePanelCompletion(key: key, markCurrentRound: belongsToCurrentRound, broadcastId: broadcastId)
     }
@@ -781,7 +1097,7 @@ final class WebViewStore: ObservableObject {
     /// when a batch empties.
     private func notePanelCompletion(key: String, markCurrentRound: Bool = true, broadcastId: String? = nil) {
         if markCurrentRound {
-            answeredLastBroadcast.insert(key)   // this panel has a fresh answer to the latest question
+            markAnswered(key)   // this panel has a fresh answer to the latest question
         }
         var completedBatches: [PendingBatch] = []
         for (id, var batch) in pendingBatches {
@@ -992,7 +1308,7 @@ final class WebViewStore: ObservableObject {
         for key in keys {
             guard let wv = cache[key] else { continue }   // API panels already complete natively
             let probeSendSeq = self.panelSendSeq[key] ?? 0
-            wv.evaluateJavaScript(Broadcaster.watchdogProbeScript()) { [weak self] result, err in
+            let handleProbe: (Any?, Error?) -> Void = { [weak self] result, err in
                 MainActor.assumeIsolated {
                     guard let self,
                           (self.panelSendSeq[key] ?? 0) == probeSendSeq else { return }
@@ -1035,10 +1351,17 @@ final class WebViewStore: ObservableObject {
                             self.watchdogWasBusy[key] = false
                             self.watchdogIdleTicks[key] = 0
                             clog("watchdog: \(key) busy→idle confirmed — synthesizing completion")
-                            self.streamingKeys.remove(key)
-                            self.notePanelCompletion(key: key, markCurrentRound: bid == self.currentBroadcastId, broadcastId: bid)
+                            self.completeBroadcastTurn(key: key, webView: wv, broadcastId: bid)
                         }
                     }
+                }
+            }
+            wv.evaluateJavaScript(Broadcaster.fastWatchdogProbeJS) { result, err in
+                if err == nil, (result == nil || result is NSNull) {
+                    // Page doesn't have __chorusLib installed yet — fall back to the full script.
+                    wv.evaluateJavaScript(Broadcaster.watchdogProbeScript(), completionHandler: handleProbe)
+                } else {
+                    handleProbe(result, err)
                 }
             }
         }
@@ -1071,6 +1394,7 @@ final class WebViewStore: ObservableObject {
     /// agent-selectable — the panels you chose to show are the ones you've consented to have
     /// asked, and letting a caller name arbitrary providers would quietly wake hidden ones.
     func agentTargetKeys() -> [String] {
+        materializePendingMounts()
         let hidden = Set((UserDefaults.standard.string(forKey: "hiddenProviders") ?? "")
             .split(separator: ",").map(String.init))
         return cache.keys.filter { !hidden.contains($0) }
@@ -1211,6 +1535,13 @@ final class WebViewStore: ObservableObject {
     /// Record/clear a panel's load failure (called from the navigation delegate).
     func noteLoadFailure(webView: WKWebView? = nil, host: String, reason: String) {
         guard let key = panelKey(for: webView, fallbackHost: host) else { return }
+        navigatingPanels.remove(key)
+        verifyingAttemptToken.removeValue(forKey: key)
+        if let dropped = queuedSendsAfterNav.removeValue(forKey: key) {
+            activePanelPayloads.removeValue(forKey: key)
+            removeStreaming(key)
+            withdrawFromPendingBatches(keys: [key], broadcastId: dropped.roundId)
+        }
         loadErrors[key] = reason
         clog("load failed — \(key): \(reason)")
     }
@@ -1220,7 +1551,47 @@ final class WebViewStore: ObservableObject {
     }
     func retryLoad(key: String) {
         loadErrors.removeValue(forKey: key)
-        cache[key]?.reload()
+        materializePendingMounts(matching: [key])
+        guard let wv = cache[key] else { return }
+        queuedSendsAfterNav.removeValue(forKey: key)
+        beginPanelNavigation(key: key) {
+            if wv.url != nil {
+                wv.reload()
+            } else if let fallback = self.savedSessionURL(for: key) ?? self.freshURL(forKey: key) {
+                wv.load(URLRequest(url: fallback))
+            }
+        }
+    }
+
+    /// Self-heal when macOS terminates a panel's WebContent process (OOM / crash). Always clears
+    /// stuck streaming/batch/SleepGuard state for the panel; reloads (with URL fallback if the
+    /// crash happened before first commit) or surfaces a Retry error card when crash-looping.
+    func handleWebContentTerminated(_ webView: WKWebView, shouldAutoReload: Bool) {
+        let host = webView.url?.host ?? ""
+        let key = panelKey(for: webView, fallbackHost: host)
+        if let key {
+            panelSendSeq[key] = (panelSendSeq[key] ?? 0) + 1
+            navigatingPanels.remove(key)
+            panelNavSeq.removeValue(forKey: key)
+            queuedSendsAfterNav.removeValue(forKey: key)
+            activePanelPayloads.removeValue(forKey: key)
+            verifyingAttemptToken.removeValue(forKey: key)
+            removeStreaming(key)
+            setLoading(key, false)
+            watchdogWasBusy.removeValue(forKey: key)
+            watchdogIdleTicks.removeValue(forKey: key)
+            watchdogLastLen.removeValue(forKey: key)
+            withdrawFromPendingBatches(keys: [key])
+        }
+        if shouldAutoReload {
+            if webView.url != nil {
+                webView.reload()
+            } else if let key, let fallback = savedSessionURL(for: key) ?? freshURL(forKey: key) {
+                webView.load(URLRequest(url: fallback))
+            }
+        } else {
+            noteLoadFailure(webView: webView, host: host, reason: L("panel.processTerminated"))
+        }
     }
 
     /// Cookie names that carry REGION / consent / preference state rather than a login session.
@@ -1278,26 +1649,58 @@ final class WebViewStore: ObservableObject {
         (ProviderRegistry.builtIn + ProviderRegistry.custom()).first { $0.key == key }?.url.host
     }
 
-    /// Drop a webview (used when a custom provider is removed) so it stops consuming memory.
-    func removeWebView(key: String) {
+    /// Drop a webview (used when a custom provider is removed or a hidden panel is torn down)
+    /// and detach all delegates, scripts, and message handlers so WebKit reclaims WebContent RAM.
+    func removeWebView(key: String, clearFavicon: Bool = true) {
         MemoryHeartbeat.shared.note("webview removed \(key)")
         panelSendSeq[key] = (panelSendSeq[key] ?? 0) + 1
+        navigatingPanels.remove(key)
+        panelNavSeq.removeValue(forKey: key)
+        queuedSendsAfterNav.removeValue(forKey: key)
+        activePanelPayloads.removeValue(forKey: key)
+        verifyingAttemptToken.removeValue(forKey: key)
+        poisonedPanels.remove(key)
+        pendingMounts.removeAll { $0.key == key }
+        keeperHomes.removeValue(forKey: key)
         urlObservers.removeValue(forKey: key)?.invalidate()
         loadingObservers.removeValue(forKey: key)?.invalidate()
-        cache[key]?.removeFromSuperview()
-        cache[key] = nil
-        streamingKeys.remove(key)
+        if let wv = cache.removeValue(forKey: key) {
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+            wv.uiDelegate = nil
+            let ucc = wv.configuration.userContentController
+            ucc.removeAllUserScripts()
+            ucc.removeScriptMessageHandler(forName: "chorusCompletion")
+            ucc.removeScriptMessageHandler(forName: "chorusJSLog")
+            LinkRoutingDelegate.shared.forget(wv)
+            wv.removeFromSuperview()
+        }
+        removeStreaming(key)
         watchdogWasBusy.removeValue(forKey: key)
         watchdogIdleTicks.removeValue(forKey: key)
         watchdogLastLen.removeValue(forKey: key)
-        answeredLastBroadcast.remove(key)
+        unmarkAnswered(key)
         withdrawFromPendingBatches(keys: [key])
-        favicons.removeValue(forKey: key)
-        loadingKeys.remove(key)
+        if clearFavicon {
+            favicons.removeValue(forKey: key)
+            faviconHosts.removeValue(forKey: key)
+        }
+        loadErrors.removeValue(forKey: key)
+        setLoading(key, false)
     }
 
     func registerWebViewForTesting(_ webView: WKWebView, key: String) {
         cache[key] = webView
+    }
+
+    func seedVisualStateForTesting(streaming: Set<String> = [],
+                                   loading: Set<String> = [],
+                                   errors: [String: String] = [:],
+                                   answered: Set<String> = []) {
+        streamingKeys = streaming
+        loadingKeys = loading
+        loadErrors = errors
+        answeredLastBroadcast = answered
     }
 
     /// Tear down a HIDDEN panel's webview to stop it consuming CPU/energy (all WebKit power
@@ -1313,7 +1716,7 @@ final class WebViewStore: ObservableObject {
             }
             return
         }
-        removeWebView(key: key)
+        removeWebView(key: key, clearFavicon: false)
         clog("hidden panel torn down — \(key) (recreated on re-show)")
     }
 
@@ -1339,12 +1742,31 @@ private struct AttachedImage: Identifiable {
 
 struct ContentView: View {
     @EnvironmentObject private var store: WebViewStore
-    @ObservedObject private var apiStore = APIChatStore.shared   // native API model panels
+    private let apiStore: APIChatStore                           // native API model panels (non-observed here; APIPanelView observes it)
+    @ObservedObject private var apiStreaming: APIStreamingState  // flips only on start/stop — 0 re-renders per token
     @ObservedObject private var voteStore = VoteStore.shared     // per-round "best answer" votes
     @State private var showStats = false
-    @State private var prompt: String = ""
-    @State private var attachedImages: [AttachedImage] = []
+    @State private var prompt: String
+    @State private var attachedImages: [AttachedImage]
     @FocusState private var promptFocused: Bool
+
+    @MainActor init(apiStore: APIChatStore? = nil,
+         initialPrompt: String = "",
+         initialImages: [NSImage] = [],
+         initialDirected: DirectedPrompt.Target? = nil,
+         initialPickerOptions: [DirectedPrompt.Target] = [],
+         initialHoveredHeaderKey: String? = nil,
+         initialDropTargetKey: String? = nil) {
+        let resolvedAPI = apiStore ?? .shared
+        self.apiStore = resolvedAPI
+        self._apiStreaming = ObservedObject(wrappedValue: resolvedAPI.streamingState)
+        self._prompt = State(initialValue: initialPrompt)
+        self._attachedImages = State(initialValue: initialImages.map { AttachedImage(image: $0) })
+        self._directedTarget = State(initialValue: initialDirected)
+        self._pickerOptions = State(initialValue: initialPickerOptions)
+        self._hoveredHeaderKey = State(initialValue: initialHoveredHeaderKey)
+        self._dropTargetKey = State(initialValue: initialDropTargetKey)
+    }
 
     // Voice input (on-device dictation) for the main composer.
     @StateObject private var dictator = SpeechDictator()
@@ -1359,9 +1781,10 @@ struct ContentView: View {
     /// Panel key awaiting confirmation for the destructive "clear all site data" action.
     @State private var clearDataConfirmKey: String? = nil
     // "Summarize answers": the synthesis sheet state.
-    /// The comparison lives in its own window (SummaryWindowController); the composer watches it
-    /// for the "comparing… / ready" chip.
-    @ObservedObject private var summary = SummaryWindowController.shared.model
+    /// The comparison lives in its own window (SummaryWindowController); the composer observes
+    /// ONLY its lightweight `status` badge so streamed summary tokens never re-render ContentView.
+    private var summary: SummaryModel { SummaryWindowController.shared.model }
+    @ObservedObject private var summaryStatus = SummaryWindowController.shared.model.status
 
     /// Gather every visible AI's latest answer (web panels via DOM scrape, API panels natively),
     /// then have `provider` synthesize a comparison. Streams the result into the summary sheet.
@@ -1517,14 +1940,18 @@ struct ContentView: View {
     @State private var lastPrompt: String = ""
 
     private var orderedProviders: [Provider] {
-        let storedKeys = providerOrderRaw.split(separator: ",").map(String.init)
+        let all = allProviders
+        let byKey = Dictionary(all.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
         var result: [Provider] = []
-        for key in storedKeys {
-            if let p = allProviders.first(where: { $0.key == key }) {
+        result.reserveCapacity(all.count)
+        for raw in providerOrderRaw.split(separator: ",") {
+            let key = String(raw)
+            if let p = byKey[key], seen.insert(key).inserted {
                 result.append(p)
             }
         }
-        for p in allProviders where !result.contains(where: { $0.key == p.key }) {
+        for p in all where seen.insert(p.key).inserted {
             result.append(p)
         }
         return result
@@ -1639,7 +2066,7 @@ struct ContentView: View {
                         ForEach(Array(row.enumerated()), id: \.element.id) { c, item in
                             if c > 0 { PaneDivider(vertical: true) }
                             panelView(item)
-                                .frame(minWidth: 300, maxWidth: .infinity)
+                                .frame(minWidth: 240, maxWidth: .infinity)
                         }
                     }
                     .frame(minHeight: 240, maxHeight: .infinity)
@@ -1655,16 +2082,16 @@ struct ContentView: View {
         .background(WindowConfigurator())
         .onAppear {
             AppearanceManager.apply(appearance)
-            // Pre-create webviews for VISIBLE panels only, so their lifecycle is independent of
-            // view rebuilds. Hidden panels used to be created too — with all power-saving disabled
-            // for the notification fix, that meant 5+ invisible full-tilt web pages burning energy
-            // around the clock. A hidden panel now costs nothing; re-showing it recreates the
-            // webview and restores its recorded conversation URL.
-            let hidden = Set(hiddenProvidersRaw.split(separator: ",").map(String.init))
-            for p in allProviders where !hidden.contains(p.key) {
-                _ = store.getOrCreate(key: p.key, url: p.url)
-            }
+            // Mount visible webviews progressively right after Frame 0 paints so the window opens
+            // instantaneously while avoiding a synchronous multi-process WebKit stampede.
+            store.scheduleVisibleMounts(visibleProviders)
             if !welcomeSeen { showWelcome = true }   // first launch only
+        }
+        .onChange(of: hiddenProvidersRaw) { _ in
+            store.scheduleVisibleMounts(visibleProviders)
+        }
+        .onChange(of: customProvidersRaw) { _ in
+            store.scheduleVisibleMounts(visibleProviders)
         }
         .onChange(of: appearance) { newValue in
             AppearanceManager.apply(newValue)
@@ -1739,23 +2166,28 @@ struct ContentView: View {
             InkCharacter(kind: kind, pose: InkPose(lookX: -0.35, lookY: 0.9))
                 .frame(height: 58)
             Text(Lf("panel.loadFailed", name))
-                .font(.chorus(13, .semibold))
+                .font(.chorus(13.5, .semibold))
             Text(reason)
-                .font(.chorus(11))
+                .font(.system(size: 11.5))
+                .lineSpacing(2)
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
+                .frame(maxWidth: 250)
                 .padding(.horizontal, 18)
             Text(L("panel.loadFailed.hint"))
-                .font(.chorus(10.5))
-                .foregroundColor(.secondary.opacity(0.75))
+                .font(.chorus(11, .medium))
+                .lineSpacing(2)
+                .foregroundColor(.secondary.opacity(0.78))
                 .multilineTextAlignment(.center)
+                .frame(maxWidth: 250)
                 .padding(.horizontal, 18)
             Button(action: retry) {
                 Text(L("panel.retry"))
                     .font(.chorus(12, .semibold))
                     .padding(.horizontal, 14).padding(.vertical, 6)
-                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .inkChip()
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .padding(.top, 2)
@@ -1765,18 +2197,25 @@ struct ContentView: View {
     }
 
     private func card(for p: Provider) -> some View {
-        VStack(spacing: 0) {
-            slimHeader(for: p, cast: .forPanel(panelIndex("w_" + p.key)))
+        let cast = InkCast.forPanel(panelIndex("w_" + p.key))
+        return VStack(spacing: 0) {
+            slimHeader(for: p, cast: cast)
             PaneDivider(vertical: false)
-            WebPanel(webView: store.getOrCreate(key: p.key, url: p.url), reflowing: reflowing)
-                .overlay(alignment: .center) {
-                    // A failed load renders as a blank white webview; say so instead.
-                    if let reason = store.loadErrors[p.key] {
-                        loadErrorCard(name: p.name, reason: reason, kind: .forPanel(panelIndex("w_" + p.key))) {
-                            store.retryLoad(key: p.key)
-                        }
+            Group {
+                if let webView = store.cachedWebView(for: p.key) {
+                    WebPanel(webView: webView, reflowing: reflowing)
+                } else {
+                    Rectangle().fill(surface)
+                }
+            }
+            .overlay(alignment: .center) {
+                // A failed load renders as a blank white webview; say so instead.
+                if let reason = store.loadErrors[p.key] {
+                    loadErrorCard(name: p.name, reason: reason, kind: cast) {
+                        store.retryLoad(key: p.key)
                     }
                 }
+            }
         }
         .clipped()
         // While a panel is dragged over this one, wash the whole pane in the accent tint. The
@@ -1798,7 +2237,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             apiSlimHeader(for: p, cast: .forPanel(panelIndex("a_" + p.id)))
             PaneDivider(vertical: false)
-            APIPanelView(provider: p)
+            APIPanelView(provider: p, store: apiStore)
         }
         .clipped()
     }
@@ -1806,8 +2245,9 @@ struct ContentView: View {
     /// Slim header for an API card: brand dot, name + model, a stop button while streaming, and
     /// a "new chat" on hover. (No hide button — API panels are added/removed in Settings.)
     private func apiSlimHeader(for p: APIProvider, cast: InkCast) -> some View {
-        HStack(spacing: 7) {
-            statusCharacter(cast, key: p.id, singing: apiStore.isStreaming(p.id))
+        let isStreaming = apiStreaming.activeIds.contains(p.id)
+        return HStack(spacing: 7) {
+            statusCharacter(cast, key: p.id, singing: isStreaming)
             Text(p.name)
                 .font(.chorus(12, .semibold))
                 .foregroundColor(.primary.opacity(0.9))
@@ -1828,7 +2268,7 @@ struct ContentView: View {
             }
             Spacer(minLength: 8)
             winnerTrophy(key: p.id, accentHost: "", name: p.name)
-            if apiStore.isStreaming(p.id) {
+            if isStreaming {
                 Button { apiStore.stop(p.id) } label: {
                     Image(systemName: "stop.fill")
                         .font(.system(size: 11, weight: .semibold))
@@ -2107,8 +2547,24 @@ struct ContentView: View {
             // The @-mention list sits ABOVE the field — the composer lives at the bottom of the
             // window, so the list opens upward like a menu that has room to grow.
             if pickerVisible {
-                MentionPicker(options: pickerOptions, selected: $pickerIndex,
-                              favicons: store.favicons) { acceptMention($0) }
+                HStack(spacing: 0) {
+                    MentionPicker(options: pickerOptions, selected: $pickerIndex,
+                                  favicons: store.favicons) { acceptMention($0) }
+                        .frame(maxWidth: 320)
+                        .background(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(colorScheme == .dark
+                                      ? Color(red: 0.19, green: 0.18, blue: 0.17)
+                                      : Ink.cream)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(ChorusTheme.hairline(colorScheme), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.08),
+                                radius: 8, y: 2)
+                    Spacer(minLength: 0)
+                }
             }
 
             HStack(alignment: .center, spacing: 10) {
@@ -2327,20 +2783,20 @@ struct ContentView: View {
     /// Next to Compare while a comparison runs or waits unseen: shows it's going, and opens its
     /// window (closing that window doesn't stop the comparison).
     @ViewBuilder private var comparisonChip: some View {
-        if summary.streaming || summary.unseen {
+        if summaryStatus.streaming || summaryStatus.unseen {
             Button { SummaryWindowController.shared.show() } label: {
                 HStack(spacing: 5) {
-                    if summary.streaming {
+                    if summaryStatus.streaming {
                         ProgressView().controlSize(.small).scaleEffect(0.55).frame(width: 12, height: 12)
                     } else {
                         Circle().fill(ChorusTheme.brandOrange).frame(width: 6, height: 6)
                     }
-                    Text(L(summary.streaming ? "summary.running" : "summary.ready")).font(.chorus(11.5, .semibold))
+                    Text(L(summaryStatus.streaming ? "summary.running" : "summary.ready")).font(.chorus(11.5, .semibold))
                 }
-                .foregroundColor(summary.streaming ? .secondary : ChorusTheme.brandOrange)
+                .foregroundColor(summaryStatus.streaming ? .secondary : ChorusTheme.brandOrange)
                 .padding(.horizontal, 9)
                 .frame(height: 24)
-                .inkChip(orange: !summary.streaming)
+                .inkChip(orange: !summaryStatus.streaming)
             }
             .buttonStyle(.plain)
             .transition(.opacity)
@@ -2461,7 +2917,7 @@ struct ContentView: View {
     }
 
     private func imagePreviewRow() -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             ForEach(attachedImages) { item in
                 ZStack(alignment: .topTrailing) {
                     Image(nsImage: item.image)
@@ -2469,10 +2925,10 @@ struct ContentView: View {
                         .aspectRatio(contentMode: .fill)
                         .frame(width: 52, height: 52)
                         .clipped()
-                        .cornerRadius(8)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(Color.white.opacity(0.12))
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
                         )
                     Button {
                         attachedImages.removeAll { $0.id == item.id }
@@ -2480,7 +2936,7 @@ struct ContentView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 16))
                             .foregroundColor(.secondary)
-                            .background(Circle().fill(.background))
+                            .background(Circle().fill(surface))
                     }
                     .buttonStyle(.plain)
                     .offset(x: 6, y: -6)
@@ -2489,6 +2945,7 @@ struct ContentView: View {
             }
             Spacer()
         }
+        .padding(.top, 5)
     }
 
     private var canSend: Bool {

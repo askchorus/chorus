@@ -43,9 +43,13 @@ enum SafariUserAgent {
         return (NSDictionary(contentsOf: plist)?["CFBundleShortVersionString"] as? String)
     }
 
-    /// What the panels use.
+    private static let cachedApplicationName: String = applicationName(
+        safariVersion: installedSafariVersion(),
+        osMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+    )
+
+    /// What the panels use (cached once per launch to avoid repeated LaunchServices + disk plist reads).
     static var applicationName: String {
-        applicationName(safariVersion: installedSafariVersion(),
-                        osMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion)
+        cachedApplicationName
     }
 }

@@ -109,33 +109,29 @@ func helpText() -> String {
 }
 
 private let helpTextEN = """
-Tips
+Quick Input Tips
 
-• Type a single word  → automatic Dictionary lookup (uses Dictionary.app)
-  ↩ press Enter to dismiss after reading the definition
-  ⎋ Esc also dismisses
+• Single word → instant Dictionary lookup
+  ↩ dismiss after reading · ⌘↩ ask all AIs · ⌘B Google search
 
-• Words not in your dictionaries (e.g. slang, internet memes):
-  no preview shows. Press ↩ Enter to broadcast and let the AIs explain.
+• @AI name → ask just one AI (e.g. @Claude)
+
+• ⌘V → attach an image or long clipboard text
 
 • Any sentence / question → broadcast to all visible AIs
-
-• /?  show this help
 """
 
 private let helpTextZH = """
-使用提示
+快捷输入提示
 
-• 输入单个词 → 自动查词典（使用 Dictionary.app）
-  ↩ 看完释义后按回车关闭
-  ⎋ Esc 也可关闭
+• 输入单个词 → 自动查词典
+  ↩ 看完关闭 · ⌘↩ 问所有 AI · ⌘B 用 Google 搜索
 
-• 词典里没有的词（如俚语、网络流行语）：
-  不显示预览。按 ↩ 回车广播，让 AI 来解释。
+• 输入 @名称 → 单独问某一家 AI（如 @Claude）
 
-• 任意句子 / 问题 → 广播给所有可见 AI
+• ⌘V 粘贴 → 自动附带剪贴板图片或长文本
 
-• /?  显示此帮助
+• 输入句子或问题 → 同时发给所有可见 AI
 """
 
 /// Heuristic: does this input look like a single-word lookup attempt
@@ -147,8 +143,11 @@ func isLikelyDictionaryQuery(_ s: String) -> Bool {
     // Must be a single token — no whitespace inside
     if trimmed.contains(where: { $0.isWhitespace }) { return false }
     // Reject sentence punctuation / slashes (commands)
-    let punctChars: Set<Character> = ["?", "？", "。", "！", "!", ",", ",", "；", ";", ":", "：", "/"]
+    let punctChars: Set<Character> = ["?", "？", "。", "！", "!", ",", "，", "、", "；", ";", ":", "：", "/"]
     if trimmed.contains(where: { punctChars.contains($0) }) { return false }
+    // Pure CJK unspaced strings longer than 5 chars are phrases/clauses, not dictionary headwords.
+    let cjkCount = trimmed.unicodeScalars.filter { (0x4E00...0x9FFF).contains($0.value) }.count
+    if cjkCount > 0 && trimmed.count > 5 { return false }
     // Reasonable length — most real words are under 40 chars
     if trimmed.count > 40 { return false }
     return true

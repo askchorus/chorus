@@ -37,9 +37,28 @@ struct SettingsView: View {
         if !minimalMode {
             Text(L(key))
                 .font(.caption)
+                .lineSpacing(1.5)
                 .foregroundColor(.secondary)
-                .padding(.vertical, 3)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    /// Groups a switch row with its optional caption inside a single `.formStyle(.grouped)` row so
+    /// SwiftUI doesn't slice a full-width divider between the toggle and its own description.
+    private func toggleRow(_ titleKey: String, desc descKey: String? = nil, isOn: Binding<Bool>) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 12) {
+                Text(L(titleKey))
+                Spacer()
+                Toggle("", isOn: isOn)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            if let descKey {
+                hint(descKey)
+            }
+        }
+        .padding(.vertical, 2)
     }
 
     @State private var newProviderName: String = ""
@@ -95,38 +114,32 @@ struct SettingsView: View {
             } header: { sectionTitle("settings.section.language") }
 
             Section {
-                Picker(L("settings.appearance.label"), selection: $appearance) {
-                    Text(L("settings.appearance.system")).tag("system")
-                    Text(L("settings.appearance.light")).tag("light")
-                    Text(L("settings.appearance.dark")).tag("dark")
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker(L("settings.appearance.label"), selection: $appearance) {
+                        Text(L("settings.appearance.system")).tag("system")
+                        Text(L("settings.appearance.light")).tag("light")
+                        Text(L("settings.appearance.dark")).tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                    hint("settings.appearance.desc")
                 }
-                .pickerStyle(.segmented)
+                .padding(.vertical, 2)
 
-                hint("settings.appearance.desc")
-
-                Toggle(L("settings.warmWeb"), isOn: $warmWebPages)
-                    .padding(.vertical, 2)
+                toggleRow("settings.warmWeb", desc: "settings.warmWeb.desc", isOn: $warmWebPages)
                     .onChange(of: warmWebPages) { on in
                         WebViewStore.shared.setWarmTint(on)
                     }
-                hint("settings.warmWeb.desc")
 
-                Toggle(L("settings.focusMode"), isOn: $focusMode)
-                    .padding(.vertical, 2)
+                toggleRow("settings.focusMode", desc: "settings.focusMode.desc", isOn: $focusMode)
                     .onChange(of: focusMode) { _ in
                         WebViewStore.shared.applyFocusToAll()
                     }
-                hint("settings.focusMode.desc")
 
-                Toggle(L("settings.minimalMode"), isOn: $minimalMode)
-                    .padding(.vertical, 2)
-                hint("settings.minimalMode.desc")
+                toggleRow("settings.minimalMode", desc: "settings.minimalMode.desc", isOn: $minimalMode)
             } header: { sectionTitle("settings.section.appearance") }
 
             Section {
-                Toggle(L("settings.menubar.show"), isOn: $showMenuBarIcon)
-                    .padding(.vertical, 2)
-                hint("settings.menubar.desc")
+                toggleRow("settings.menubar.show", desc: "settings.menubar.desc", isOn: $showMenuBarIcon)
             } header: { sectionTitle("settings.section.menubar") }
 
             Section {
@@ -140,21 +153,16 @@ struct SettingsView: View {
                     )
                 }
 
-                Toggle(L("settings.foregroundOnSend"), isOn: $foregroundMainOnSend)
-                    .padding(.vertical, 2)
+                toggleRow("settings.foregroundOnSend", isOn: $foregroundMainOnSend)
 
-                Toggle(L("settings.autoPaste"), isOn: $autoPasteOnSummon)
-                    .padding(.vertical, 2)
-
-                hint("settings.quickInput.desc")
+                toggleRow("settings.autoPaste", desc: "settings.quickInput.desc", isOn: $autoPasteOnSummon)
             } header: { sectionTitle("settings.section.quickInput") }
 
             Section {
-                Toggle(L("settings.restoreSession"), isOn: $restoreSession)
-                    .padding(.vertical, 2)
-                hint("settings.restoreSession.desc")
+                toggleRow("settings.restoreSession", desc: "settings.restoreSession.desc", isOn: $restoreSession)
 
                 hint("settings.providers.desc")
+                    .padding(.vertical, 2)
 
                 ForEach(allProviders) { p in
                     HStack(spacing: 8) {
@@ -190,28 +198,32 @@ struct SettingsView: View {
                     return !addedHosts.contains { $0.contains(h) || h.contains($0) }
                 }
                 if !availablePresets.isEmpty {
-                    Text(L("settings.providers.quickAdd"))
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.top, 4)
-                    FlowLayout(spacing: 8) {
-                        ForEach(availablePresets, id: \.url) { preset in
-                            Button {
-                                ProviderRegistry.addCustom(name: preset.name, urlString: preset.url)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "plus").font(.system(size: 10, weight: .bold))
-                                    Text(preset.name).font(.system(size: 12))
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L("settings.providers.quickAdd"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        FlowLayout(spacing: 8) {
+                            ForEach(availablePresets, id: \.url) { preset in
+                                Button {
+                                    ProviderRegistry.addCustom(name: preset.name, urlString: preset.url)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                                        Text(preset.name).font(.chorus(12, .medium))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        CapsuleBox(fill: Color.primary.opacity(0.06),
+                                                   stroke: Color.primary.opacity(0.10))
+                                    )
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(Color.primary.opacity(0.06)))
-                                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+                                .buttonStyle(.plain)
+                                .help(preset.url)
                             }
-                            .buttonStyle(.plain)
-                            .help(preset.url)
                         }
                     }
+                    .padding(.vertical, 3)
                 }
 
                 // Or add any other AI by name + URL.
@@ -220,18 +232,19 @@ struct SettingsView: View {
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 110)
-                    TextField(text: $newProviderURL, prompt: Text("https://chat.deepseek.com")) { EmptyView() }
+                    TextField(text: $newProviderURL, prompt: Text(verbatim: "https://chat.deepseek.com")) { EmptyView() }
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                         .onSubmit(addProvider)
                     Button(L("settings.providers.add"), action: addProvider)
                         .disabled(newProviderURL.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                .padding(.top, 4)
+                .padding(.vertical, 2)
             } header: { sectionTitle("settings.section.providers") }
 
             Section {
                 hint("settings.api.desc")
+                    .padding(.vertical, 2)
 
                 ForEach(apiProviders) { p in
                     HStack(spacing: 8) {
@@ -261,117 +274,134 @@ struct SettingsView: View {
                 }
 
                 // One-tap presets prefill the form below.
-                Text(L("settings.api.presets")).font(.caption).foregroundColor(.secondary).padding(.top, 4)
-                FlowLayout(spacing: 8) {
-                    ForEach(APIProviderRegistry.presets, id: \.name) { preset in
-                        Button {
-                            newAPIName = preset.name
-                            newAPIBase = preset.baseURL
-                            newAPIModel = preset.model
-                            newAPIEffort = ""
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "plus").font(.system(size: 10, weight: .bold))
-                                Text(preset.name).font(.system(size: 12))
-                                if !preset.needsKey {
-                                    Text(L("settings.api.local")).font(.system(size: 9)).foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("settings.api.presets")).font(.caption).foregroundColor(.secondary)
+                    FlowLayout(spacing: 8) {
+                        ForEach(APIProviderRegistry.presets, id: \.name) { preset in
+                            Button {
+                                newAPIName = preset.name
+                                newAPIBase = preset.baseURL
+                                newAPIModel = preset.model
+                                newAPIEffort = ""
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                                    Text(preset.name).font(.chorus(12, .medium))
+                                    if !preset.needsKey {
+                                        Text(L("settings.api.local")).font(.chorus(9.5, .medium)).foregroundColor(.secondary)
+                                    }
                                 }
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(
+                                    CapsuleBox(fill: Color.primary.opacity(0.06),
+                                               stroke: Color.primary.opacity(0.10))
+                                )
                             }
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(Capsule().fill(Color.primary.opacity(0.06)))
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+                            .buttonStyle(.plain)
+                            .help(preset.baseURL)
                         }
-                        .buttonStyle(.plain)
-                        .help(preset.baseURL)
                     }
                 }
+                .padding(.vertical, 3)
 
                 // Add form
-                HStack(spacing: 8) {
-                    TextField(text: $newAPIName, prompt: Text(L("settings.api.name"))) { EmptyView() }
-                        .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 110)
-                    TextField(text: $newAPIModel, prompt: Text(L("settings.api.model"))) { EmptyView() }
-                        .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 150)
-                }
-                .padding(.top, 2)
-                TextField(text: $newAPIBase, prompt: Text("https://api.openai.com/v1")) { EmptyView() }
-                    .labelsHidden().textFieldStyle(.roundedBorder)
-                HStack(spacing: 8) {
-                    Text(L("settings.api.effort")).font(.system(size: 12)).foregroundColor(.secondary)
-                    Picker(L("settings.api.effort"), selection: $newAPIEffort) {
-                        Text(L("settings.api.effort.default")).tag("")
-                        ForEach(ReasoningEffort.allCases, id: \.self) { e in
-                            Text(L("settings.api.effort.\(e.rawValue)")).tag(e.rawValue)
-                        }
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 8) {
+                        TextField(text: $newAPIName, prompt: Text(L("settings.api.name"))) { EmptyView() }
+                            .labelsHidden().textFieldStyle(.roundedBorder).frame(width: 120)
+                        TextField(text: $newAPIModel, prompt: Text(L("settings.api.model"))) { EmptyView() }
+                            .labelsHidden().textFieldStyle(.roundedBorder)
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                }
-                hint("settings.api.effort.hint")
-                HStack(spacing: 8) {
-                    SecureField(text: $newAPIKey,
-                                prompt: Text(editingAPIId == nil ? L("settings.api.key") : L("settings.api.keyEdit"))) { EmptyView() }
+                    TextField(text: $newAPIBase, prompt: Text(verbatim: "https://api.openai.com/v1")) { EmptyView() }
                         .labelsHidden().textFieldStyle(.roundedBorder)
-                    if editingAPIId != nil {
-                        Button(L("settings.api.cancel")) {
-                            editingAPIId = nil
-                            newAPIName = ""; newAPIBase = ""; newAPIModel = ""; newAPIKey = ""; newAPIEffort = ""
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 8) {
+                            Text(L("settings.api.effort")).font(.system(size: 12)).foregroundColor(.secondary)
+                            Spacer(minLength: 4)
+                            Picker(L("settings.api.effort"), selection: $newAPIEffort) {
+                                Text(L("settings.api.effort.default")).tag("")
+                                ForEach(ReasoningEffort.allCases, id: \.self) { e in
+                                    Text(L("settings.api.effort.\(e.rawValue)")).tag(e.rawValue)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .fixedSize()
                         }
+                        hint("settings.api.effort.hint")
                     }
-                    Button(editingAPIId == nil ? L("settings.api.add") : L("settings.api.save")) {
-                        let ok: Bool
-                        if let id = editingAPIId {
-                            ok = APIProviderRegistry.update(id: id, name: newAPIName, baseURL: newAPIBase, model: newAPIModel, apiKey: newAPIKey,
-                                                            effort: ReasoningEffort(rawValue: newAPIEffort))
-                        } else {
-                            ok = APIProviderRegistry.add(name: newAPIName, baseURL: newAPIBase, model: newAPIModel, apiKey: newAPIKey,
-                                                         effort: ReasoningEffort(rawValue: newAPIEffort))
+                    .padding(.top, 2)
+                    HStack(spacing: 8) {
+                        SecureField(text: $newAPIKey,
+                                    prompt: Text(editingAPIId == nil ? L("settings.api.key") : L("settings.api.keyEdit"))) { EmptyView() }
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                        if editingAPIId != nil {
+                            Button(L("settings.api.cancel")) {
+                                editingAPIId = nil
+                                newAPIName = ""; newAPIBase = ""; newAPIModel = ""; newAPIKey = ""; newAPIEffort = ""
+                            }
                         }
-                        if ok {
-                            newAPIName = ""; newAPIBase = ""; newAPIModel = ""; newAPIKey = ""; newAPIEffort = ""
-                            editingAPIId = nil
-                            apiProvidersRaw = UserDefaults.standard.string(forKey: "apiProviders") ?? ""
+                        Button(editingAPIId == nil ? L("settings.api.add") : L("settings.api.save")) {
+                            let ok: Bool
+                            if let id = editingAPIId {
+                                ok = APIProviderRegistry.update(id: id, name: newAPIName, baseURL: newAPIBase, model: newAPIModel, apiKey: newAPIKey,
+                                                                effort: ReasoningEffort(rawValue: newAPIEffort))
+                            } else {
+                                ok = APIProviderRegistry.add(name: newAPIName, baseURL: newAPIBase, model: newAPIModel, apiKey: newAPIKey,
+                                                             effort: ReasoningEffort(rawValue: newAPIEffort))
+                            }
+                            if ok {
+                                newAPIName = ""; newAPIBase = ""; newAPIModel = ""; newAPIKey = ""; newAPIEffort = ""
+                                editingAPIId = nil
+                                apiProvidersRaw = UserDefaults.standard.string(forKey: "apiProviders") ?? ""
+                            }
                         }
+                        .disabled(newAPIName.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || newAPIBase.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
-                    .disabled(newAPIName.trimmingCharacters(in: .whitespaces).isEmpty
-                              || newAPIBase.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
+                .padding(.vertical, 3)
             } header: { sectionTitle("settings.section.apiModels") }
 
             Section {
-                Toggle(L("settings.agent.enable"), isOn: $agentBridgeEnabled)
-                hint("settings.agent.desc")
+                toggleRow("settings.agent.enable", desc: "settings.agent.desc", isOn: $agentBridgeEnabled)
                 if agentBridgeEnabled {
-                    HStack(spacing: 8) {
-                        Text(L("settings.agent.endpoint")).font(.caption).foregroundColor(.secondary)
-                        Text("127.0.0.1:\(AgentBridge.shared.port)")
-                            .font(.system(size: 11, design: .monospaced))
-                        Button(L("settings.agent.copyConfig")) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(AgentBridge.shared.token, forType: .string)
-                            agentTokenCopied = true
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(L("settings.agent.endpoint")).font(.caption).foregroundColor(.secondary)
+                            Text(verbatim: "127.0.0.1:\(AgentBridge.shared.port)")
+                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            Spacer(minLength: 4)
+                            Button(L("settings.agent.copyConfig")) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(AgentBridge.shared.token, forType: .string)
+                                agentTokenCopied = true
+                            }
+                            .controlSize(.small)
+                            if agentTokenCopied {
+                                Text(L("settings.about.copied")).font(.caption).foregroundColor(.secondary)
+                            }
                         }
-                        .font(.caption)
-                        if agentTokenCopied {
-                            Text(L("settings.about.copied")).font(.caption).foregroundColor(.secondary)
-                        }
+                        hint("settings.agent.tokenHint")
                     }
-                    hint("settings.agent.tokenHint")
+                    .padding(.vertical, 2)
                 }
             } header: { sectionTitle("settings.section.agent") }
 
             Section {
-                Picker(L("settings.notify.picker"), selection: $notifyMode) {
-                    Text(L("settings.notify.off")).tag("off")
-                    Text(L("settings.notify.quickOnly")).tag("quickOnly")
-                    Text(L("settings.notify.always")).tag("always")
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker(L("settings.notify.picker"), selection: $notifyMode) {
+                        Text(L("settings.notify.off")).tag("off")
+                        Text(L("settings.notify.quickOnly")).tag("quickOnly")
+                        Text(L("settings.notify.always")).tag("always")
+                    }
+                    .pickerStyle(.menu)
+
+                    hint("settings.notify.desc")
                 }
-                .pickerStyle(.menu)
+                .padding(.vertical, 2)
 
-                hint("settings.notify.desc")
-
-                HStack {
+                HStack(spacing: 10) {
                     Button(L("settings.notify.test")) {
                         CompletionNotifier.shared.sendTestNotification()
                     }
@@ -380,30 +410,41 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
+                    Spacer(minLength: 0)
                 }
                 .padding(.vertical, 2)
 
-                Divider().padding(.vertical, 4)
-
-                Toggle(L("settings.notify.waitAllVisible"), isOn: $notifyWaitAllVisible)
-                hint("settings.notify.waitAllVisible.desc")
+                toggleRow("settings.notify.waitAllVisible", desc: "settings.notify.waitAllVisible.desc", isOn: $notifyWaitAllVisible)
 
                 if !notifyWaitAllVisible {
-                    Text(L("settings.notify.waitFor"))
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L("settings.notify.waitFor"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
 
-                    ForEach(allProviders) { p in
-                        Toggle(p.name, isOn: requiredBinding(for: p.key))
-                            .padding(.leading, 4)
-                    }
-                    // Native API panels can block the notification too.
-                    ForEach(apiProviders) { p in
-                        Toggle("\(p.name)  ·  API", isOn: requiredBinding(for: p.id))
-                            .padding(.leading, 4)
-                    }
+                        ForEach(allProviders) { p in
+                            HStack {
+                                Text(p.name)
+                                Spacer()
+                                Toggle("", isOn: requiredBinding(for: p.key))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                            }
+                        }
+                        // Native API panels can block the notification too.
+                        ForEach(apiProviders) { p in
+                            HStack {
+                                Text("\(p.name)  ·  API")
+                                Spacer()
+                                Toggle("", isOn: requiredBinding(for: p.id))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                            }
+                        }
 
-                    hint("settings.notify.waitDesc")
+                        hint("settings.notify.waitDesc")
+                    }
+                    .padding(.vertical, 3)
                 }
             } header: { sectionTitle("settings.section.notifications") }
 
@@ -578,21 +619,23 @@ struct ChipPill: View {
     var body: some View {
         HStack(spacing: 5) {
             Text(text)
-                .font(.system(size: 12))
+                .font(.system(size: 12, weight: .medium))
                 .lineLimit(1)
             Button(action: onDelete) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 11))
-                    .foregroundColor(.secondary.opacity(0.55))
+                    .foregroundColor(.secondary.opacity(0.6))
             }
             .buttonStyle(.plain)
             .help(L("settings.prompts.remove"))
         }
         .padding(.leading, 11)
         .padding(.trailing, 6)
-        .padding(.vertical, 6)
-        .background(Capsule().fill(Color.primary.opacity(0.06)))
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08)))
+        .padding(.vertical, 5.5)
+        .background(
+            CapsuleBox(fill: Color.primary.opacity(0.06),
+                       stroke: Color.primary.opacity(0.10))
+        )
     }
 }
 

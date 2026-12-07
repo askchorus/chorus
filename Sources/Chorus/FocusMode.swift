@@ -127,10 +127,7 @@ enum FocusMode {
         """),
     ]
 
-    /// Adds this site's stylesheet (a no-op on sites without rules). Re-adds it if a framework
-    /// re-renders <head> — the observer watches head's direct children only, so it costs nothing
-    /// while an answer streams.
-    static var addJS: String {
+    private static let cachedAddJS: String = {
         let map = Dictionary(uniqueKeysWithValues: rules.map { ($0.host, $0.css) })
         let json = (try? JSONSerialization.data(withJSONObject: map, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
@@ -141,22 +138,45 @@ enum FocusMode {
           if (!css) return;
           var ID='chorus-focus';
           function add(){
-            if (document.getElementById(ID)) return;
+            var existing=document.getElementById(ID);
+            if (existing) {
+              if (document.head && existing.parentNode !== document.head) document.head.appendChild(existing);
+              return;
+            }
+            var root=document.head||document.documentElement;
+            if (!root) return;
             var s=document.createElement('style'); s.id=ID; s.textContent=css;
-            (document.head||document.documentElement).appendChild(s);
+            root.appendChild(s);
           }
           add();
-          if (!window.__chorusFocusObs && document.head) {
-            window.__chorusFocusObs=new MutationObserver(function(){ if(!document.getElementById(ID)) add(); });
-            window.__chorusFocusObs.observe(document.head,{childList:true});
+          function watchHead(){
+            if (!document.head || window.__chorusFocusHeadObs) return !!window.__chorusFocusHeadObs;
+            add();
+            window.__chorusFocusHeadObs=new MutationObserver(function(){ if(!document.getElementById(ID)) add(); });
+            window.__chorusFocusHeadObs.observe(document.head,{childList:true});
+            return true;
+          }
+          if (!watchHead() && document.documentElement && !window.__chorusFocusBootObs) {
+            window.__chorusFocusBootObs=new MutationObserver(function(){
+              add();
+              if (watchHead()) { window.__chorusFocusBootObs.disconnect(); window.__chorusFocusBootObs=null; }
+            });
+            window.__chorusFocusBootObs.observe(document.documentElement,{childList:true});
           }
         })();
         """
-    }
+    }()
+
+    /// Adds this site's stylesheet (a no-op on sites without rules). Safe at both `.atDocumentStart`
+    /// (zero FOUC — attaches to `<html>` before `<body>` parses, then moves into `<head>` once
+    /// available) and post-load. Re-adds it if a framework re-renders `<head>`.
+    static var addJS: String { cachedAddJS }
 
     static let removeJS = """
     (function(){
       var s=document.getElementById('chorus-focus'); if(s) s.remove();
+      if(window.__chorusFocusHeadObs){ window.__chorusFocusHeadObs.disconnect(); window.__chorusFocusHeadObs=null; }
+      if(window.__chorusFocusBootObs){ window.__chorusFocusBootObs.disconnect(); window.__chorusFocusBootObs=null; }
       if(window.__chorusFocusObs){ window.__chorusFocusObs.disconnect(); window.__chorusFocusObs=null; }
     })();
     """

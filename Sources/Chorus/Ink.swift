@@ -534,6 +534,57 @@ struct InkSendButtonLabel: View {
     }
 }
 
+/// Draws a true semicircle-ended pill using explicit circular arcs + `.stroke` inside a `Canvas`,
+/// avoiding macOS 26 `Capsule().strokeBorder` vertical tangent spike artifacts at minX/maxX.
+struct CapsuleBox: View {
+    var fill: Color
+    var stroke: Color
+    var lineWidth: CGFloat = 1
+    var shadowColor: Color? = nil
+    var shadowOffsetY: CGFloat = 0
+
+    private func pillPath(in rect: CGRect) -> Path {
+        guard rect.width > 0, rect.height > 0 else { return Path() }
+        let r = min(rect.width, rect.height) / 2
+        var p = Path()
+        if rect.width >= rect.height {
+            let lx = rect.minX + r, rx = rect.maxX - r, cy = rect.midY
+            p.move(to: CGPoint(x: lx, y: rect.minY))
+            p.addLine(to: CGPoint(x: rx, y: rect.minY))
+            p.addArc(center: CGPoint(x: rx, y: cy), radius: r,
+                     startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
+            p.addLine(to: CGPoint(x: lx, y: rect.maxY))
+            p.addArc(center: CGPoint(x: lx, y: cy), radius: r,
+                     startAngle: .degrees(90), endAngle: .degrees(270), clockwise: false)
+            p.closeSubpath()
+        } else {
+            p.addRoundedRect(in: rect, cornerSize: CGSize(width: r, height: r), style: .circular)
+        }
+        return p
+    }
+
+    var body: some View {
+        Canvas { gc, size in
+            let drop = max(0, shadowOffsetY)
+            if let sc = shadowColor, drop > 0 {
+                let shadowRect = CGRect(x: 0, y: drop, width: size.width, height: max(0, size.height - drop))
+                gc.fill(pillPath(in: shadowRect), with: .color(sc))
+            }
+            let inset = CGRect(x: lineWidth / 2,
+                               y: lineWidth / 2,
+                               width: max(0, size.width - lineWidth),
+                               height: max(0, size.height - drop - lineWidth))
+            let path = pillPath(in: inset)
+            gc.fill(path, with: .color(fill))
+            if lineWidth > 0 {
+                gc.stroke(path, with: .color(stroke), style: StrokeStyle(lineWidth: lineWidth, lineJoin: .round))
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 /// The composer's chips share one shape: a capsule — a faint ink wash for "…", layout and
 /// mic; orange for "✦ 汇总".
 struct InkChipBackground: ViewModifier {
@@ -544,8 +595,12 @@ struct InkChipBackground: ViewModifier {
         content
             // Neutral chips sit slightly INTO the bar (a faint ink wash), never lighter than it —
             // light chips read as white dots on the warm chrome.
-            .background(Capsule().fill(orange ? Ink.orange.opacity(0.12) : Ink.line(scheme).opacity(0.055)))
-            .overlay(Capsule().strokeBorder(orange ? Ink.orange.opacity(0.32) : Ink.line(scheme).opacity(0.10)))
+            .background(
+                CapsuleBox(
+                    fill: orange ? Ink.orange.opacity(0.12) : Ink.line(scheme).opacity(0.055),
+                    stroke: orange ? Ink.orange.opacity(0.32) : Ink.line(scheme).opacity(0.10)
+                )
+            )
     }
 }
 

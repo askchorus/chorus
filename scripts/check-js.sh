@@ -22,6 +22,7 @@ let scripts: [(String, String)] = [
   ("uploadLocate", "(async () => {\\n" + Broadcaster.geminiUploadLocateBody() + "\\n})"),
   ("busy", Broadcaster.busyCheckScript()),
   ("watchdogProbe", Broadcaster.watchdogProbeScript()),
+  ("fastWatchdogProbe", Broadcaster.fastWatchdogProbeJS),
   ("extract", Broadcaster.extractAnswerScript()),
 ]
 for (name, s) in scripts {
